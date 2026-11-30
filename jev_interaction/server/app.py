@@ -17,7 +17,9 @@ import base64
 import json
 import logging
 import os
+import signal
 import time
+import uuid
 from collections import OrderedDict
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -350,6 +352,41 @@ async def harness_link(ws: WebSocket):
         if link is not None:
             HUB.drop(link)
             LOG.info("harness left: %s", link.harness)
+            if LOCAL and HUB.talker() is None:
+                GONE["task"] = GONE.get("task") or asyncio.get_running_loop().create_task(_harness_gone())
+
+
+GONE: dict = {}                         # the wait after the last talking connector left (_harness_gone)
+HARNESS_GONE_GRACE_S = float(os.getenv("JEV_HARNESS_GONE_GRACE_S", "20"))
+GONE_SAID = {"zh": "编程助手那边断开了，我先下线，重新打开就能接着聊。",
+             "en": "The coding agent disconnected, so I'm going offline. Start it again and we can pick up."}
+
+
+async def _harness_gone() -> None:
+    """The harness that lends the voice its model went away (its window closed, or it crashed) and did not come back:
+    with nobody to write the lines the call would only listen, so the voice says so once and the server ends, closing
+    the microphone. The connector starts a fresh one the next time voice interaction is turned on."""
+    try:
+        await asyncio.sleep(HARNESS_GONE_GRACE_S)          # a restart of the same window rejoins within this
+        if HUB.talker() is not None:
+            return
+        LOG.info("no harness to talk on: ending the local call")
+        voice = HUB.voice()
+        if voice is not None and not voice.closed:
+            text = GONE_SAID["zh" if str(voice.speak_language).startswith("zh") else "en"]
+            lid = uuid.uuid4().hex
+            voice.gen += 1
+            try:
+                await voice.send(type="line", gen=voice.gen, id=lid, text=text, audio=f"/tts/{lid}")
+                await asyncio.sleep(6.0)                   # long enough for the line to be played
+            except Exception:  # noqa: BLE001 - the line is a courtesy; the call ends either way
+                pass
+        call = LOCAL.pop("call", None)
+        if call is not None:
+            call.cancel()
+        os.kill(os.getpid(), signal.SIGTERM)
+    finally:
+        GONE.pop("task", None)
 
 
 @app.get("/harness/setup")

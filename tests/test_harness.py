@@ -729,3 +729,50 @@ def test_deepseek_harness_plugin_sets_up_starts_and_stops_the_call_server(tmp_pa
     assert out["on"].startswith("Voice interaction is on")
     assert [k["harness"] for k in out["links"]] == ["DeepSeek Harness"]
     assert out["off"] == "Voice interaction is off." and out["gone"] is True
+
+
+async def test_the_voice_says_once_and_the_server_ends_when_the_harness_never_comes_back(monkeypatch):
+    """The harness that lends its model crashed: the call must not sit listening with nobody to write its lines."""
+    from jev_interaction.server import app as server
+    sent, killed = [], []
+
+    class Voice:
+        closed, gen, speak_language = False, 3, "zh"
+
+        async def send(self, **event):
+            sent.append(event)
+
+    class Hub:
+        def talker(self):
+            return None
+
+        def voice(self):
+            return Voice()
+
+    call = asyncio.get_running_loop().create_task(asyncio.sleep(60))
+    monkeypatch.setattr(server, "HUB", Hub())
+    monkeypatch.setattr(server, "LOCAL", {"call": call})
+    monkeypatch.setattr(server, "HARNESS_GONE_GRACE_S", 0)
+    monkeypatch.setattr(server.os, "kill", lambda pid, sig: killed.append(sig))
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(server.asyncio, "sleep", lambda s: real_sleep(0))
+    await server._harness_gone()
+    await real_sleep(0)
+    assert [e["type"] for e in sent] == ["line"] and "断开" in sent[0]["text"] and sent[0]["gen"] == 4
+    assert call.cancelled() and killed and not server.LOCAL
+
+
+async def test_a_harness_that_rejoins_within_the_grace_keeps_the_call(monkeypatch):
+    from jev_interaction.server import app as server
+    killed = []
+
+    class Hub:
+        def talker(self):
+            return object()
+
+    monkeypatch.setattr(server, "HUB", Hub())
+    monkeypatch.setattr(server, "LOCAL", {"call": object()})
+    monkeypatch.setattr(server, "HARNESS_GONE_GRACE_S", 0)
+    monkeypatch.setattr(server.os, "kill", lambda pid, sig: killed.append(sig))
+    await server._harness_gone()
+    assert not killed and "call" in server.LOCAL

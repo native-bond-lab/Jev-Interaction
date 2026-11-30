@@ -178,6 +178,7 @@ For whoever picks this up. Each of these was seen on a real run or is a known ga
 | echo, with speakers | handled by dropping words that are mostly its own (`Config.echo_tail_s`); a stretch the recognizer closes with its words and the user's in one piece still gets through. Real echo cancellation (the OS's voice processing, or a WebRTC one fed what is played) is not there |
 | the talking model | it sometimes says it will try again without writing the `/task` line; once in a while it writes its planning out, which is then spoken (it is told that everything it writes is said, `adapters/claude_cli.py`); it wrote `/task` as a tool call a few times (taken as it comes, `tasks.action`) |
 | when the news is told | a clock (`Config.task_report_after_s`), not a question to Jev. The sleep and echo numbers are starting values too; none has been tuned on recorded calls |
+| the harness going away | the voice waits `JEV_HARNESS_GONE_GRACE_S` (20 s) for it to rejoin, then says once that it is going offline and the call server ends; the next `/interaction` starts a fresh one |
 | permission prompts | told to the user, answered on their screen. Answering by voice (the `PermissionRequest` hook can decide) is not wired |
 | stopping a task | Codex CLI tasks are terminated on cancellation; Claude Code cannot be interrupted from outside and finishes its current turn |
 | other voices in the room | the local call has no voiceprint on; anyone's voice is heard and wakes it |
