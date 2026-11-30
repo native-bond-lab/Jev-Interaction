@@ -33,6 +33,18 @@ they go in, `~/.jev-interaction/.env`, where their names are already waiting (th
 speech provider's). What you choose is kept in the same file. Then the session listens, and you can talk.
 `/interaction:stop` ends it, and so does pressing Esc while it is listening.
 
+## Set it up in Codex CLI
+
+1. Install the package: `python -m pip install "jev-interaction[server,local]"`.
+2. Register the connector: `codex mcp add jev-interaction -- jev-interaction connect codex`.
+3. Restart Codex, then ask it to call the connector's `start` tool.
+
+`start` starts the local call server and reports any missing voice settings. Configure the response model, Jev key, and
+speech providers in the Jev-Interaction settings page or `.env`; do not provide secrets in chat. Tasks travel from the
+hub to `codex exec --json` in the project folder; its progress and results return over the hub. Follow-up words resume
+the Codex task thread. This does not inject work into an already-running interactive Codex turn. The voice response
+model remains independent of the Codex task model.
+
 ## Set it up in DeepSeek Harness
 
 1. Install the package: `pipx install "jev-interaction[server,local]"` or `uv tool install "jev-interaction[server,local]"`.
@@ -84,6 +96,7 @@ the `.env` closes the microphone while a line plays instead (then you cannot tal
 |---|---|
 | `listen` | waits for what you ask for out loud and gives it to the session, with a task number |
 | `say` | the session's words for you to hear: the outcome, in a sentence or two |
+| `progress` (Codex) | sends a short update while the session works |
 | `stop` | ends voice interaction |
 | `setup` | the first time: keeps what you chose |
 
@@ -166,7 +179,7 @@ For whoever picks this up. Each of these was seen on a real run or is a known ga
 | the talking model | it sometimes says it will try again without writing the `/task` line; once in a while it writes its planning out, which is then spoken (it is told that everything it writes is said, `adapters/claude_cli.py`); it wrote `/task` as a tool call a few times (taken as it comes, `tasks.action`) |
 | when the news is told | a clock (`Config.task_report_after_s`), not a question to Jev. The sleep and echo numbers are starting values too; none has been tuned on recorded calls |
 | permission prompts | told to the user, answered on their screen. Answering by voice (the `PermissionRequest` hook can decide) is not wired |
-| stopping a task | Claude Code cannot be interrupted from outside: "stop" only drops the task on the voice's side |
+| stopping a task | Codex CLI tasks are terminated on cancellation; Claude Code cannot be interrupted from outside and finishes its current turn |
 | other voices in the room | the local call has no voiceprint on; anyone's voice is heard and wakes it |
 | the generic speech adapters | `openai-compatible` recognition and synthesis are tested against a stand-in only, with no real service yet |
 | other harnesses | Codex's is checked without its hooks and outside the interactive window; DeepSeek Harness's in `dsh web` only, and it is not on npm. The hub's protocol for another one is at the top of `harness.py` |

@@ -224,6 +224,42 @@ async def test_the_connector_is_an_mcp_server_with_three_tools_and_one_the_model
     assert written()[-1]["error"]["code"] == -32601
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows process trees use taskkill")
+def test_stopping_the_codex_connector_kills_and_reaps_its_windows_server_process_tree(monkeypatch):
+    class Process:
+        pid = 1234
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout):
+            self.wait_timeout = timeout
+            self.returncode = 0
+            return 0
+
+        def terminate(self):
+            raise AssertionError("the process tree kill should stop this process")
+
+        def kill(self):
+            raise AssertionError("the process tree kill should finish within its wait limit")
+
+    process = Process()
+    service = CC.Service()
+    service.server = process
+    killed = []
+
+    def taskkill(args, **options):
+        killed.append((args, options))
+        process.returncode = 0
+
+    monkeypatch.setattr(CC.subprocess, "run", taskkill)
+    service.stop()
+    assert killed == [(["taskkill", "/PID", "1234", "/T", "/F"], {
+        "check": False, "stdout": CC.subprocess.DEVNULL, "stderr": CC.subprocess.DEVNULL, "timeout": 5})]
+    assert process.wait_timeout == 5 and service.server is None
+
+
 async def test_the_session_listens_does_the_work_says_the_outcome_and_listens_again():
     c, hub, written = connector()
     await call(c, 1, "listen")                                           # waits: nothing asked yet
@@ -335,7 +371,17 @@ async def test_what_the_user_chose_the_first_time_is_kept_and_a_key_never_goes_t
     await call(c, 1, "setup", values={"JEV_FAST_MODEL": "haiku", "ASR_PROVIDER": "elevenlabs"})
     assert answer(written, 1) == "Kept. Call listen again."
     env = (tmp_path / ".env")
-    assert env.read_text() == "JEV_FAST_MODEL=haiku\nASR_PROVIDER=elevenlabs\n" and oct(env.stat().st_mode)[-3:] == "600"
+    assert env.read_text() == "JEV_FAST_MODEL=haiku\nASR_PROVIDER=elevenlabs\n"
+    if os.name == "nt":
+        import getpass
+        import subprocess
+
+        acl = subprocess.run(["icacls", str(env)], capture_output=True, text=True, check=True).stdout
+        principal = (f"{os.getenv('USERDOMAIN')}\\{os.getenv('USERNAME')}"
+                     if os.getenv("USERNAME") else getpass.getuser())
+        assert f"{principal}:(F)" in acl and "BUILTIN\\Users" not in acl and "Everyone" not in acl
+    else:
+        assert oct(env.stat().st_mode)[-3:] == "600"
     await call(c, 2, "setup", values={"TTS_API_KEY": "sk-secret"})
     assert "is a key" in answer(written, 2) and "sk-secret" not in env.read_text()
     CC.keep({"TTS_API_KEY": "", "JEV_FAST_MODEL": "sonnet"})                 # a key's name waits in the file for its value
@@ -406,11 +452,12 @@ for line in sys.stdin:
 
 
 async def test_claude_codes_own_model_talks_through_one_open_command_line(tmp_path):
+    import sys
+
     from jev_interaction.adapters.claude_cli import ClaudeCodeResponder
     fake = tmp_path / "claude"
     fake.write_text(FAKE_CLAUDE)
-    fake.chmod(0o755)
-    r = ClaudeCodeResponder(model="haiku", command=str(fake))
+    r = ClaudeCodeResponder(model="haiku", command=[sys.executable, str(fake)])
     first = [{"role": "system", "content": "You are Biscuit."}, {"role": "user", "content": "[event: they spoke]\nHello?"}]
     assert [x async for x in r.lines(first)] == ["Sure thing.", "On it."]
     more = [*first, {"role": "assistant", "content": "Sure thing.\nOn it."}, {"role": "user", "content": "(background task 1 started)"},
@@ -664,14 +711,14 @@ def test_deepseek_harness_plugin_sets_up_starts_and_stops_the_call_server(tmp_pa
     root = pathlib.Path(__file__).resolve().parent.parent
     home = tmp_path / "home"
     (home / ".jev-interaction").mkdir(parents=True)
-    bin_ = tmp_path / "jev-interaction"
-    bin_.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m jev_interaction.cli "$@"\n')
-    bin_.chmod(0o755)
+    bin_ = tmp_path / "jev-interaction.py"
+    bin_.write_text("from jev_interaction.cli import main\nmain()\n")
     driver = tmp_path / "driver.mjs"
     driver.write_text(DSH_DRIVER % {"plugin": json.dumps((root / "connectors/deepseek-harness/index.js").as_uri()),
                                     "hub": json.dumps(str(home / ".jev-interaction" / "hub"))})
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("JEV_", "ASR_", "TTS_", "LLM_", "ELEVENLABS_", "DASHSCOPE_"))}
-    env = {**clean, "HOME": str(home), "JEV_HOME": str(tmp_path / "jev"), "JEV_INTERACTION_BIN": str(bin_), "JEV_LOCAL_AUDIO": "0",
+    env = {**clean, "HOME": str(home), "JEV_HOME": str(tmp_path / "jev"), "JEV_HUB_FILE": str(home / ".jev-interaction" / "hub"),
+           "JEV_INTERACTION_BIN": str(bin_), "JEV_PYTHON_BIN": sys.executable, "JEV_LOCAL_AUDIO": "0",
            "JEV_VOICEPRINT": "0", "JEV_SOUND": "off", "PYTHONPATH": str(root)}
     done = subprocess.run([node, str(driver)], capture_output=True, text=True, env=env, cwd=tmp_path, timeout=120)
     assert done.returncode == 0, done.stderr[-800:]

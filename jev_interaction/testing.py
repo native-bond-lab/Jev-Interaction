@@ -140,6 +140,16 @@ class FakeSynthesizer:
         yield text.encode("utf-8")
 
 
+_scripted_sessions: list[Session] = []
+
+
+async def close_scripted_sessions() -> None:
+    sessions = list(_scripted_sessions)
+    _scripted_sessions.clear()
+    for session in sessions:
+        await asyncio.wait_for(session.close(), timeout=3.0)
+
+
 def scripted_session(answers: dict | None = None, policies: dict | None = None, profile: Profile | None = None,
                      send: Callable[[dict], Awaitable[None]] | None = None, embedder=None, sound=None, executors=None,
                      **config) -> tuple[Session, list[dict], FakeJudge]:
@@ -155,6 +165,7 @@ def scripted_session(answers: dict | None = None, policies: dict | None = None, 
     s = Session(profile or Profile("Mara Quinn", task="A companion who chats.", manner="Chatty listener."), send=collect,
                 judge=judge, recognizer=FakeRecognizer(), responder=FakeResponder(), vad=FakeVAD(), config=cfg,
                 embedder=embedder, sound=sound, executors=executors)
+    _scripted_sessions.append(s)
     return s, events, judge
 
 

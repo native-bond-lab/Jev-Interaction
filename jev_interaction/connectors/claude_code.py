@@ -31,6 +31,7 @@ MCP is spoken by hand here (newline-delimited JSON-RPC): a handful of messages, 
 from __future__ import annotations
 
 import asyncio
+import getpass
 import json
 import os
 import pathlib
@@ -39,6 +40,7 @@ import socket
 import subprocess
 import sys
 import threading
+import uuid
 
 from ..harness import needs, where
 
@@ -177,7 +179,12 @@ def keep(values: dict[str, str]) -> None:
             del left[name]
     lines += [f"{k}={v}" for k, v in left.items()]
     f.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    f.chmod(0o600)
+    if os.name == "nt":
+        principal = f"{os.getenv('USERDOMAIN')}\\{os.getenv('USERNAME')}" if os.getenv("USERNAME") else getpass.getuser()
+        subprocess.run(["icacls", str(f), "/inheritance:r", "/grant:r", f"{principal}:(F)"],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    else:
+        f.chmod(0o600)
 
 
 def unset(origin: str) -> tuple[list[str], list[str], str]:
@@ -239,14 +246,27 @@ class Service:
     def stop(self) -> None:
         p, self.server = self.server, None
         if p is not None and p.poll() is None:
-            try:
-                os.killpg(p.pid, 15)
-            except OSError:
-                p.terminate()
+            if os.name == "nt":
+                try:
+                    subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], check=False,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                if p.poll() is None:
+                    p.terminate()
+            else:
+                try:
+                    os.killpg(p.pid, 15)
+                except OSError:
+                    p.terminate()
             try:
                 p.wait(5)                         # gone before anything looks for a call server again
             except subprocess.TimeoutExpired:
                 p.kill()
+                try:
+                    p.wait(2)
+                except subprocess.TimeoutExpired:
+                    pass
 
 
 # ---------------------------------------------------------------------- the MCP server
@@ -255,6 +275,7 @@ class Connector:
         self.cwd, self.out = cwd, out or sys.stdout
         self.url = url                            # a hub given by hand (a test): joined as it is, nothing started
         self.service = service or Service()
+        self.session_id = os.getenv("JEV_CONNECT_SESSION_ID") or uuid.uuid4().hex
         self.hub = None                           # the socket to the call server's hub, while joined
         self.reader: asyncio.Task | None = None
         self.on = False                           # voice interaction is on in this session
@@ -307,7 +328,8 @@ class Connector:
                 self.hub = await websockets.connect(url, max_size=None)
         except Exception as exc:  # noqa: BLE001
             return f"the call server could not be reached: {type(exc).__name__}"
-        await self.to_hub({"type": "hello", "harness": HARNESS, "cwd": self.cwd, "steer": "turn", "acks": True})
+        await self.to_hub({"type": "hello", "harness": HARNESS, "session_id": self.session_id,
+                           "cwd": self.cwd, "steer": "turn", "acks": True})
         self.reader = asyncio.get_running_loop().create_task(self._from_hub(self.hub))
         return ""
 
