@@ -178,9 +178,9 @@ policies:
 | 部件 | 接口 | 自带实现 |
 |---|---|---|
 | VAD | `is_voice(pcm) -> bool`，可选 `voiced_ms(pcm, playing) -> int` | `TenVAD`、`EnergyVAD` |
-| 语音识别 | 流式，按段输出 | `ScribeRealtime`（ElevenLabs）、`ParaformerRealtime`（阿里云百炼） |
+| 语音识别 | 流式，按段输出 | `ScribeRealtime`（ElevenLabs）、`ParaformerRealtime`（阿里云百炼）、火山引擎（豆包）流式识别、sherpa-onnx（离线，免密钥）、任意兼容 OpenAI 的接口 |
 | 大模型 | `lines(messages)`，逐句流式 | `OpenAICompatResponder` |
-| 语音合成 | `audio(text)`，流式字节 | `ElevenLabsTTS`、`CosyVoiceTTS`（阿里云百炼） |
+| 语音合成 | `audio(text)`，流式字节 | `ElevenLabsTTS`、`CosyVoiceTTS`（阿里云百炼）、火山引擎（豆包）、Edge TTS（免密钥）、任意兼容 OpenAI 的接口 |
 | 声音模型（可选） | `score(pcm)` 返回说完的概率、`ready`、`warm()` | `SmartTurn`（`[sound]` 可选依赖）：从声音听是不是说完了；`JEV_SOUND` 可选别的已注册模型 |
 | 声纹（可选） | `embed(pcm)` 返回单位向量、`ready`、`warm()` | `EcapaEmbedder`（`[voiceprint]` 可选依赖）：通话前念约 20 秒加通话中学会来电者的声音，挂断即删；`JEV_VOICEPRINT` 可选别的已注册模型 |
 | 法官 | `ask(questions, state)` | `JevClient` |

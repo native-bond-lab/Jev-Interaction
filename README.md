@@ -225,9 +225,9 @@ knobs on, Jev-Interaction is first on 3 metrics and in the top three on 8.
 | piece | protocol | included |
 |---|---|---|
 | VAD | `is_voice(pcm) -> bool`, optionally `voiced_ms(pcm, playing) -> int` | `TenVAD`, `EnergyVAD` |
-| recognizer | streaming, closed segments | `ScribeRealtime` (ElevenLabs), `ParaformerRealtime` (Alibaba Cloud Bailian) |
+| recognizer | streaming, closed segments | `ScribeRealtime` (ElevenLabs), `ParaformerRealtime` (Alibaba Cloud Bailian), Volcengine (Doubao) streaming, sherpa-onnx (offline, no key), any OpenAI-compatible endpoint |
 | responder | `lines(messages) -> async lines` | `OpenAICompatResponder` |
-| synthesizer | `audio(text) -> async bytes` | `ElevenLabsTTS`, `CosyVoiceTTS` (Alibaba Cloud Bailian) |
+| synthesizer | `audio(text) -> async bytes` | `ElevenLabsTTS`, `CosyVoiceTTS` (Alibaba Cloud Bailian), Volcengine (Doubao), Edge TTS (no key), any OpenAI-compatible endpoint |
 | sound model (optional) | `score(pcm) -> p(finished)`, `ready`, `warm()` | `SmartTurn` (`[sound]` extra): has the user finished, from the voice; `JEV_SOUND` picks a registered one |
 | speaker embedder (optional) | `embed(pcm) -> unit vector`, `ready`, `warm()` | `EcapaEmbedder` (`[voiceprint]` extra): the caller's voiceprint, from 20 s read before the call and the call itself, cleared at hang-up; `JEV_VOICEPRINT` picks a registered one |
 | judge | `ask(questions, state) -> probabilities` | `JevClient` |
