@@ -184,7 +184,7 @@ For whoever picks this up. Each of these was seen on a real run or is a known ga
 | the generic speech adapters | `openai-compatible` recognition and synthesis are tested against a stand-in only, with no real service yet |
 | other harnesses | Codex's is checked without its hooks and outside the interactive window; DeepSeek Harness's in `dsh web` only, and it is not on npm. The hub's protocol for another one is at the top of `harness.py` |
 | the fast model | it has to follow the `/task` convention: Codex's smallest did not. Nothing checks this at setup; a test line at first run could |
-| other systems | real calls checked on macOS; the connectors and their tests also run on Windows in CI |
+| other systems | real calls checked on macOS; Windows support (process handling, key file permissions) is written but not tested in CI |
 
 To see what a session really does, in what order: `JEV_CONNECT_LOG=/tmp/connect.log` in Claude Code's environment
 writes every tool call the plugin's server gets and what it answered.
