@@ -302,6 +302,12 @@ async def test_the_users_voice_wakes_it_and_the_words_that_woke_it_are_heard():
     assert s.asleep and not heard
     await s.on_audio(FRAME)                                              # 400 ms in a row: awake
     assert not s.asleep and {"type": "wake", "why": "voice"} in events
+    # Audio reaches the recognizer on its own task; waking does not wait for the network send.
+    async def frames_sent():
+        while len(heard) < 3:
+            await asyncio.sleep(0.001)
+
+    await asyncio.wait_for(frames_sent(), timeout=1.0)
     assert heard == [6400, 6400, 6400] and s.utt is not None             # the kept audio went to the recognizer
     await s.on_segment(Segment("How is it going?"))
     assert s.woke == "" and s.utt.text == "How is it going?"

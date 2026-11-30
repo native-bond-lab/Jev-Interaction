@@ -12,7 +12,7 @@
 // followup() and steer(), turns, tools and approvals out. The talking is done on the harness's own model: the call
 // server asks for each reply (`talk`) and the plugin writes it with ctx.llm.stream on the fast model the user chose
 // (JEV_FAST_MODEL, as provider/model). The session they work in keeps its own.
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
@@ -56,7 +56,12 @@ function doing(tool, raw) {
 export function stopServer(child) {
   if (!child) return
   if (process.platform === 'win32') {
-    try { child.kill() } catch { /* gone already */ }
+    const killed = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+      stdio: 'ignore', windowsHide: true, timeout: 5000,
+    })
+    if (killed.error || killed.status !== 0) {
+      try { child.kill() } catch { /* gone already */ }
+    }
     return
   }
   try { process.kill(-child.pid, 'SIGTERM') } catch { try { child.kill('SIGTERM') } catch { /* gone already */ } }
@@ -96,7 +101,10 @@ export function apply(ctx) {
     fs.mkdirSync(HOME, { recursive: true })
     let said = '', gone = false
     for (const bin of PLACES) {
-      const child = spawn(bin, ['serve', '--port', String(port), '--quiet'], {
+      const args = ['serve', '--port', String(port), '--quiet']
+      const pythonScript = /\.py$/i.test(bin)
+      const child = spawn(pythonScript ? (process.env.JEV_PYTHON_BIN || process.env.PYTHON || process.env.PYTHON3 || 'python') : bin,
+        pythonScript ? [bin, ...args] : args, {
         stdio: ['ignore', 'pipe', 'pipe'], detached: true,
         windowsHide: true,                  // Windows gives a console program its own window otherwise: no window, it talks
         // the call is on this computer's own microphone and speakers, and the talking is done on the harness's model

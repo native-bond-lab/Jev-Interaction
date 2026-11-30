@@ -224,6 +224,230 @@ async def test_the_connector_is_an_mcp_server_with_three_tools_and_one_the_model
     assert written()[-1]["error"]["code"] == -32601
 
 
+async def test_codex_exec_json_events_route_voice_tasks_progress_and_results_through_the_hub(tmp_path, monkeypatch):
+    import sys
+
+    from jev_interaction.connectors import codex
+
+    fake = tmp_path / "codex.py"
+    log = tmp_path / "codex-events.jsonl"
+    fake.write_text("""import json, os, sys
+prompt = sys.stdin.read()
+with open(os.environ["JEV_FAKE_CODEX_LOG"], "a", encoding="utf-8") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "prompt": prompt}) + "\\n")
+print(json.dumps({"type": "thread.started", "thread_id": "thread-1"}), flush=True)
+print(json.dumps({"type": "item.started", "item": {"type": "command_execution"}}), flush=True)
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "The check passed."}}), flush=True)
+print(json.dumps({"type": "turn.completed"}), flush=True)
+""")
+    monkeypatch.setenv("JEV_FAKE_CODEX_LOG", str(log))
+    out, hub = io.StringIO(), FakeHubSocket()
+    c = codex.CodexConnector("/work/app", out=out, codex_bin=[sys.executable, str(fake)])
+    c.hub = hub
+    await c._mcp({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+    written = json.loads(out.getvalue().splitlines()[-1])
+    assert written["result"]["serverInfo"]["name"] == "jev-interaction-codex"
+    assert "codex exec --json" in written["result"]["instructions"]
+    await c._mcp({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    assert [tool["name"] for tool in json.loads(out.getvalue().splitlines()[-1])["result"]["tools"]] == [
+        "start", "stop", "status", "setup"]
+    assert c.service.llm_default is None and c.session_id
+
+    c.on = True
+    c.worker = asyncio.create_task(c._work())
+    await c._hub_event({"type": "prompt", "task": "8", "text": "inspect the failing route"})
+    await c.queue.join()
+    await c._hub_event({"type": "steer", "task": "8", "text": "also verify the response status"})
+    await c.queue.join()
+    invocations = [json.loads(line) for line in log.read_text().splitlines()]
+    assert invocations[0]["argv"][:2] == ["exec", "--json"]
+    assert "--cd" in invocations[0]["argv"]
+    assert invocations[0]["argv"][invocations[0]["argv"].index("--cd") + 1] == c.cwd
+    assert invocations[0]["prompt"] == "inspect the failing route"
+    assert invocations[1]["argv"][:3] == ["exec", "resume", "--json"]
+    assert invocations[1]["argv"][invocations[1]["argv"].index("--cd") + 1] == c.cwd
+    assert invocations[1]["argv"][-2] == "thread-1"
+    assert invocations[1]["prompt"] == "also verify the response status"
+    assert hub.got == [
+        {"type": "turn_start", "text": "inspect the failing route", "ours": True},
+        {"type": "progress", "text": "Codex is running a command"},
+        {"type": "turn_end", "text": "The check passed."},
+        {"type": "turn_start", "text": "also verify the response status", "ours": True},
+        {"type": "progress", "text": "Codex is running a command"},
+        {"type": "turn_end", "text": "The check passed."},
+    ]
+    await c.stop()
+
+
+async def test_restarting_codex_voice_does_not_run_prompts_left_from_the_previous_call(tmp_path, monkeypatch):
+    import sys
+
+    from jev_interaction.connectors import codex
+
+    fake = tmp_path / "codex.py"
+    log = tmp_path / "codex-events.jsonl"
+    fake.write_text("""import os
+with open(os.environ["JEV_FAKE_CODEX_LOG"], "a", encoding="utf-8") as f:
+    f.write("started")
+""")
+    service = type("Service", (), {"llm_default": None, "start": lambda self: ("ws://local", ""),
+                                   "stop": lambda self: None})()
+    c = codex.CodexConnector("/work/app", codex_bin=[sys.executable, str(fake)], service=service)
+    c.queue.put_nowait(("old-task", "a request from the previous call"))
+    c.pending["old-task"] = 1
+    c.threads["old-task"] = "old-thread"
+    c.hub = FakeHubSocket()
+    await c.stop()
+
+    monkeypatch.setenv("JEV_FAKE_CODEX_LOG", str(log))
+
+    async def join():
+        c.hub = FakeHubSocket()
+
+    c._join = join
+    assert "is on" in await c.start()
+    await asyncio.wait_for(c.queue.join(), timeout=1)
+    assert not log.exists()
+    assert not c.pending and not c.threads
+    await c.stop()
+
+
+async def test_codex_setup_keeps_provider_choices_but_rejects_api_keys(tmp_path, monkeypatch):
+    from jev_interaction.connectors import codex
+
+    monkeypatch.setenv("JEV_HOME", str(tmp_path))
+    out = io.StringIO()
+    c = codex.CodexConnector("/work/app", out=out)
+    await c._mcp({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                  "params": {"name": "setup", "arguments": {"values": {"ASR_PROVIDER": "openai-compatible"}}}})
+    await settle()
+    assert "Kept" in json.loads(out.getvalue().splitlines()[-1])["result"]["content"][0]["text"]
+    assert (tmp_path / ".env").read_text() == "ASR_PROVIDER=openai-compatible\n"
+    await c._mcp({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                  "params": {"name": "setup", "arguments": {"values": {"TTS_API_KEY": "do-not-save"}}}})
+    await settle()
+    assert "is a key" in json.loads(out.getvalue().splitlines()[-1])["result"]["content"][0]["text"]
+    assert "do-not-save" not in (tmp_path / ".env").read_text()
+
+
+async def test_codex_start_reports_a_missing_cli_before_starting_the_microphone_service(tmp_path):
+    from jev_interaction.connectors import codex
+
+    class Service:
+        llm_default = None
+        called = False
+
+        def start(self):
+            self.called = True
+            return "unused", ""
+
+    service = Service()
+    connector = codex.CodexConnector("/work/app", codex_bin=str(tmp_path / "codex-missing.exe"), service=service)
+    assert "set JEV_CODEX_BIN" in await connector.start()
+    assert not service.called and not connector.on
+
+
+async def test_codex_json_stream_that_stops_mid_task_is_terminated_with_a_bounded_error(tmp_path):
+    import sys
+
+    from jev_interaction.connectors import codex
+
+    fake = tmp_path / "codex.py"
+    fake.write_text("import time\nprint('{\"type\":\"thread.started\",\"thread_id\":\"t\"}', flush=True)\ntime.sleep(30)\n")
+    hub = FakeHubSocket()
+    c = codex.CodexConnector("/work/app", codex_bin=[sys.executable, str(fake)], task_timeout_s=1)
+    c.hub, c.on = hub, True
+    c.worker = asyncio.create_task(c._work())
+    started = asyncio.get_running_loop().time()
+    await c._hub_event({"type": "prompt", "task": "11", "text": "check the build"})
+    await c.queue.join()
+    assert asyncio.get_running_loop().time() - started < 4
+    assert hub.got[-1]["type"] == "turn_end" and "limit" in hub.got[-1]["error"]
+    await c.stop()
+
+
+async def test_cancelling_a_codex_cli_task_kills_it_without_reporting_a_stale_result(tmp_path):
+    import sys
+
+    from jev_interaction.connectors import codex
+
+    fake = tmp_path / "codex.py"
+    fake.write_text("import time\nprint('{\"type\":\"thread.started\",\"thread_id\":\"t\"}', flush=True)\ntime.sleep(30)\n")
+    hub = FakeHubSocket()
+    c = codex.CodexConnector("/work/app", codex_bin=[sys.executable, str(fake)], task_timeout_s=5)
+    c.hub, c.on = hub, True
+    c.worker = asyncio.create_task(c._work())
+    await c._hub_event({"type": "prompt", "task": "13", "text": "search for the bug"})
+    deadline = asyncio.get_running_loop().time() + 3
+    while "13" not in c.processes and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.01)
+    assert "13" in c.processes
+    await c._hub_event({"type": "cancel", "task": "13"})
+    await asyncio.wait_for(c.queue.join(), timeout=3)
+    assert [event["type"] for event in hub.got] == ["turn_start"]
+    assert not c.processes
+    await c.stop()
+
+
+async def test_codex_cli_that_lingers_after_turn_completed_does_not_delay_the_spoken_result(tmp_path):
+    import sys
+
+    from jev_interaction.connectors import codex
+
+    fake = tmp_path / "codex.py"
+    fake.write_text("""import json, time
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Finished."}}), flush=True)
+print(json.dumps({"type": "turn.completed"}), flush=True)
+time.sleep(30)
+""")
+    hub = FakeHubSocket()
+    c = codex.CodexConnector("/work/app", codex_bin=[sys.executable, str(fake)], task_timeout_s=5)
+    c.hub, c.on = hub, True
+    c.worker = asyncio.create_task(c._work())
+    started = asyncio.get_running_loop().time()
+    await c._hub_event({"type": "prompt", "task": "12", "text": "verify the result"})
+    await c.queue.join()
+    assert asyncio.get_running_loop().time() - started < 4
+    assert hub.got[-1] == {"type": "turn_end", "text": "Finished."}
+    await c.stop()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process trees use taskkill")
+def test_stopping_the_codex_connector_kills_and_reaps_its_windows_server_process_tree(monkeypatch):
+    class Process:
+        pid = 1234
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout):
+            self.wait_timeout = timeout
+            self.returncode = 0
+            return 0
+
+        def terminate(self):
+            raise AssertionError("the process tree kill should stop this process")
+
+        def kill(self):
+            raise AssertionError("the process tree kill should finish within its wait limit")
+
+    process = Process()
+    service = CC.Service()
+    service.server = process
+    killed = []
+
+    def taskkill(args, **options):
+        killed.append((args, options))
+        process.returncode = 0
+
+    monkeypatch.setattr(CC.subprocess, "run", taskkill)
+    service.stop()
+    assert killed == [(["taskkill", "/PID", "1234", "/T", "/F"], {
+        "check": False, "stdout": CC.subprocess.DEVNULL, "stderr": CC.subprocess.DEVNULL, "timeout": 5})]
+    assert process.wait_timeout == 5 and service.server is None
+
+
 async def test_the_session_listens_does_the_work_says_the_outcome_and_listens_again():
     c, hub, written = connector()
     await call(c, 1, "listen")                                           # waits: nothing asked yet
@@ -335,7 +559,17 @@ async def test_what_the_user_chose_the_first_time_is_kept_and_a_key_never_goes_t
     await call(c, 1, "setup", values={"JEV_FAST_MODEL": "haiku", "ASR_PROVIDER": "elevenlabs"})
     assert answer(written, 1) == "Kept. Call listen again."
     env = (tmp_path / ".env")
-    assert env.read_text() == "JEV_FAST_MODEL=haiku\nASR_PROVIDER=elevenlabs\n" and oct(env.stat().st_mode)[-3:] == "600"
+    assert env.read_text() == "JEV_FAST_MODEL=haiku\nASR_PROVIDER=elevenlabs\n"
+    if os.name == "nt":
+        import getpass
+        import subprocess
+
+        acl = subprocess.run(["icacls", str(env)], capture_output=True, text=True, check=True).stdout
+        principal = (f"{os.getenv('USERDOMAIN')}\\{os.getenv('USERNAME')}"
+                     if os.getenv("USERNAME") else getpass.getuser())
+        assert f"{principal}:(F)" in acl and "BUILTIN\\Users" not in acl and "Everyone" not in acl
+    else:
+        assert oct(env.stat().st_mode)[-3:] == "600"
     await call(c, 2, "setup", values={"TTS_API_KEY": "sk-secret"})
     assert "is a key" in answer(written, 2) and "sk-secret" not in env.read_text()
     CC.keep({"TTS_API_KEY": "", "JEV_FAST_MODEL": "sonnet"})                 # a key's name waits in the file for its value
@@ -406,11 +640,12 @@ for line in sys.stdin:
 
 
 async def test_claude_codes_own_model_talks_through_one_open_command_line(tmp_path):
+    import sys
+
     from jev_interaction.adapters.claude_cli import ClaudeCodeResponder
     fake = tmp_path / "claude"
     fake.write_text(FAKE_CLAUDE)
-    fake.chmod(0o755)
-    r = ClaudeCodeResponder(model="haiku", command=str(fake))
+    r = ClaudeCodeResponder(model="haiku", command=[sys.executable, str(fake)])
     first = [{"role": "system", "content": "You are Biscuit."}, {"role": "user", "content": "[event: they spoke]\nHello?"}]
     assert [x async for x in r.lines(first)] == ["Sure thing.", "On it."]
     more = [*first, {"role": "assistant", "content": "Sure thing.\nOn it."}, {"role": "user", "content": "(background task 1 started)"},
@@ -592,14 +827,14 @@ def test_deepseek_harness_plugin_sets_up_starts_and_stops_the_call_server(tmp_pa
     root = pathlib.Path(__file__).resolve().parent.parent
     home = tmp_path / "home"
     (home / ".jev-interaction").mkdir(parents=True)
-    bin_ = tmp_path / "jev-interaction"
-    bin_.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m jev_interaction.cli "$@"\n')
-    bin_.chmod(0o755)
+    bin_ = tmp_path / "jev-interaction.py"
+    bin_.write_text("from jev_interaction.cli import main\nmain()\n")
     driver = tmp_path / "driver.mjs"
     driver.write_text(DSH_DRIVER % {"plugin": json.dumps((root / "connectors/deepseek-harness/index.js").as_uri()),
                                     "hub": json.dumps(str(home / ".jev-interaction" / "hub"))})
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("JEV_", "ASR_", "TTS_", "LLM_", "ELEVENLABS_", "DASHSCOPE_"))}
-    env = {**clean, "HOME": str(home), "JEV_HOME": str(tmp_path / "jev"), "JEV_INTERACTION_BIN": str(bin_), "JEV_LOCAL_AUDIO": "0",
+    env = {**clean, "HOME": str(home), "JEV_HOME": str(tmp_path / "jev"), "JEV_HUB_FILE": str(home / ".jev-interaction" / "hub"),
+           "JEV_INTERACTION_BIN": str(bin_), "JEV_PYTHON_BIN": sys.executable, "JEV_LOCAL_AUDIO": "0",
            "JEV_VOICEPRINT": "0", "JEV_SOUND": "off", "PYTHONPATH": str(root)}
     done = subprocess.run([node, str(driver)], capture_output=True, text=True, env=env, cwd=tmp_path, timeout=120)
     assert done.returncode == 0, done.stderr[-800:]

@@ -37,6 +37,7 @@ import socket
 import subprocess
 import sys
 import threading
+import uuid
 
 from ..harness import needs, where
 
@@ -186,8 +187,9 @@ def unset(origin: str) -> tuple[list[str], list[str], str]:
 class Service:
     """The call server this connector started; it ends with the connector."""
 
-    def __init__(self):
+    def __init__(self, llm_default: str | None = "claude-code"):
         self.server: subprocess.Popen | None = None
+        self.llm_default = llm_default
 
     def start(self) -> tuple[str, str]:
         """(hub address, "") once a call server is up and set up; ("", why not) otherwise. Blocking: run in a thread."""
@@ -206,8 +208,10 @@ class Service:
             HOME.mkdir(parents=True, exist_ok=True)
             # the call is on this computer's own microphone and speakers, and the talking is done by Claude Code's own
             # model unless the user chose another
-            env = {**os.environ, "JEV_HARNESS": "1", "JEV_HOME": os.getenv("JEV_HOME") or str(HOME), "JEV_LLM_DEFAULT": "claude-code",
+            env = {**os.environ, "JEV_HARNESS": "1", "JEV_HOME": os.getenv("JEV_HOME") or str(HOME),
                    "JEV_LOCAL_AUDIO": os.getenv("JEV_LOCAL_AUDIO") or "1"}
+            if self.llm_default:
+                env["JEV_LLM_DEFAULT"] = self.llm_default
             log = open(HOME / "server.log", "ab")        # noqa: SIM115 - the server's for as long as it runs
             self.server = subprocess.Popen([sys.executable, "-m", "jev_interaction.cli", "serve", "--port", str(port), "--quiet"],
                                            env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
@@ -236,14 +240,27 @@ class Service:
     def stop(self) -> None:
         p, self.server = self.server, None
         if p is not None and p.poll() is None:
-            try:
-                os.killpg(p.pid, 15)
-            except OSError:
-                p.terminate()
+            if os.name == "nt":
+                try:
+                    subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], check=False,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                if p.poll() is None:
+                    p.terminate()
+            else:
+                try:
+                    os.killpg(p.pid, 15)
+                except OSError:
+                    p.terminate()
             try:
                 p.wait(5)                         # gone before anything looks for a call server again
             except subprocess.TimeoutExpired:
                 p.kill()
+                try:
+                    p.wait(2)
+                except subprocess.TimeoutExpired:
+                    pass
 
 
 # ---------------------------------------------------------------------- the MCP server
@@ -252,6 +269,7 @@ class Connector:
         self.cwd, self.out = cwd, out or sys.stdout
         self.url = url                            # a hub given by hand (a test): joined as it is, nothing started
         self.service = service or Service()
+        self.session_id = os.getenv("JEV_CONNECT_SESSION_ID") or uuid.uuid4().hex
         self.hub = None                           # the socket to the call server's hub, while joined
         self.reader: asyncio.Task | None = None
         self.on = False                           # voice interaction is on in this session
@@ -304,7 +322,8 @@ class Connector:
                 self.hub = await websockets.connect(url, max_size=None)
         except Exception as exc:  # noqa: BLE001
             return f"the call server could not be reached: {type(exc).__name__}"
-        await self.to_hub({"type": "hello", "harness": HARNESS, "cwd": self.cwd, "steer": "turn", "acks": True})
+        await self.to_hub({"type": "hello", "harness": HARNESS, "session_id": self.session_id,
+                           "cwd": self.cwd, "steer": "turn", "acks": True})
         self.reader = asyncio.get_running_loop().create_task(self._from_hub(self.hub))
         return ""
 

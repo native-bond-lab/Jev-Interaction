@@ -1,6 +1,7 @@
 # Voice interaction inside a coding agent
 
-You are in Claude Code (or DeepSeek Harness, where the command is `/interaction`). You run `/interaction:start`, and from then on you can talk, to the computer itself: a voice
+You are in Claude Code, Codex CLI, or DeepSeek Harness (where the command is `/interaction`). Start voice interaction from
+the harness, and from then on you can talk, to the computer itself: a voice
 companion hears you through its microphone, hands what you ask for to the session you are in, says how far it has got
 when you ask, and tells you through its speakers when it is done. While nothing is happening it sleeps. There is no
 page and no window.
@@ -32,6 +33,18 @@ Nothing starts until the fast model is chosen. Keys are not typed into the conve
 they go in, `~/.jev-interaction/.env`, where their names are already waiting (the judge's, `JEV_API_KEY`, and the
 speech provider's). What you choose is kept in the same file. Then the session listens, and you can talk.
 `/interaction:stop` ends it, and so does pressing Esc while it is listening.
+
+## Set it up in Codex CLI
+
+1. Install the package: `python -m pip install "jev-interaction[server,local]"`.
+2. Register the connector: `codex mcp add jev-interaction -- jev-interaction connect codex`.
+3. Restart Codex, then ask it to call the connector's `start` tool.
+
+`start` starts the local call server and reports any missing voice settings. Configure the response model, Jev key, and
+speech providers in the Jev-Interaction settings page or `.env`; do not provide secrets in chat. Tasks travel from the
+hub to `codex exec --json` in the project folder; its progress and results return over the hub. Follow-up words resume
+the Codex task thread. This does not inject work into an already-running interactive Codex turn. The voice response
+model remains independent of the Codex task model.
 
 ## Set it up in DeepSeek Harness
 
@@ -70,6 +83,7 @@ the `.env` closes the microphone while a line plays instead (then you cannot tal
 |---|---|
 | `listen` | waits for what you ask for out loud and gives it to the session, with a task number |
 | `say` | the session's words for you to hear: the outcome, in a sentence or two |
+| `progress` (Codex) | sends a short update while the session works |
 | `stop` | ends voice interaction |
 | `setup` | the first time: keeps what you chose |
 
@@ -143,11 +157,11 @@ For whoever picks this up. Each of these was seen on a real run or is a known ga
 | the talking model | it sometimes says it will try again without writing the `/task` line; once in a while it writes its planning out, which is then spoken (it is told that everything it writes is said, `adapters/claude_cli.py`); it wrote `/task` as a tool call a few times (taken as it comes, `tasks.action`) |
 | when the news is told | a clock (`Config.task_report_after_s`), not a question to Jev. The sleep and echo numbers are starting values too; none has been tuned on recorded calls |
 | permission prompts | told to the user, answered on their screen. Answering by voice (the `PermissionRequest` hook can decide) is not wired |
-| stopping a task | Claude Code cannot be interrupted from outside: "stop" only drops the task on the voice's side |
+| stopping a task | Codex CLI tasks are terminated on cancellation; Claude Code cannot be interrupted from outside and finishes its current turn |
 | other voices in the room | the local call has no voiceprint on; anyone's voice is heard and wakes it |
 | the generic speech adapters | `openai-compatible` recognition and synthesis are tested against a stand-in only, with no real service yet |
-| other harnesses | a Codex connector is not written; the hub's protocol is at the top of `harness.py`. DeepSeek Harness's is checked in `dsh web` only, and is not on npm |
-| other systems | checked on macOS only (`bin/connect.sh` is a shell script; the audio is miniaudio's) |
+| other harnesses | Codex tasks run through `codex exec --json` in the configured project folder, separate from an already-running interactive Codex turn. DeepSeek Harness is checked in `dsh web` only, and is not on npm |
+| audio devices | real microphone/speaker calls have been checked on macOS; automated platform and connector tests also run on Windows |
 
 To see what a session really does, in what order: `JEV_CONNECT_LOG=/tmp/connect.log` in Claude Code's environment
 writes every tool call the plugin's server gets and what it answered.
