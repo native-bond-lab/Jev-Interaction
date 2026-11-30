@@ -560,6 +560,20 @@ async def test_a_caller_waits_in_line_until_a_call_ends_and_is_told_where_they_s
     await asyncio.sleep(1.2)
     assert not waits[1].done() and b.sent[-1]["ahead"] == 0                  # the second moved up and was told
     waits[1].cancel()
+    await asyncio.gather(waits[1], return_exceptions=True)
+
+
+async def test_a_test_session_stops_its_asr_queue_waiter_before_loop_shutdown():
+    from jev_interaction.testing import close_scripted_sessions
+
+    s, _, _ = make({})
+    await s.on_audio(b"\x00" * 6400)
+    feeder = s._asr_task
+    assert feeder is not None
+    await asyncio.sleep(0)
+    await asyncio.wait_for(close_scripted_sessions(), timeout=4)
+    await asyncio.wait_for(feeder, timeout=1)
+    assert feeder.done()
 
 
 def test_a_line_of_tags_alone_has_no_voice():
