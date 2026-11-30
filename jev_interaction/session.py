@@ -210,10 +210,19 @@ class Session:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         if self._asr_task is not None:
-            self._asr_task.cancel()
-            done, _ = await asyncio.wait({self._asr_task}, timeout=2.0)
+            if self._asr_in is not None:
+                if self._asr_in.full():
+                    try:
+                        self._asr_in.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                self._asr_in.put_nowait(None)
+            done, _ = await asyncio.wait({self._asr_task}, timeout=3.0)
             if not done:
-                self.rec.write("asr", what="audio feeder did not stop within 2 s")
+                self._asr_task.cancel()
+                done, _ = await asyncio.wait({self._asr_task}, timeout=1.0)
+            if not done:
+                self.rec.write("asr", what="audio feeder did not stop within 4 s")
         await self.asr.close()
         if self.embedder is not None:
             self.voiceprint.clear()               # the caller's voice is kept for this call only
@@ -279,6 +288,8 @@ class Session:
             except asyncio.TimeoutError:
                 pcm = self._silence_frame()
                 self.rec.write("asr", what="keepalive silence frame")
+            if pcm is None:
+                return
             try:
                 await asyncio.wait_for(self.asr.send(pcm), self.ASR_SEND_TIMEOUT_S)
                 self.asr_send_failed = False

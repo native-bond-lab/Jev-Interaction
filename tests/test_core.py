@@ -572,8 +572,8 @@ async def test_a_test_session_stops_its_asr_queue_waiter_before_loop_shutdown():
     assert feeder is not None
     await asyncio.sleep(0)
     await asyncio.wait_for(close_scripted_sessions(), timeout=4)
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(feeder, timeout=1)
+    await asyncio.wait_for(feeder, timeout=1)
+    assert feeder.done()
 
 
 def test_a_line_of_tags_alone_has_no_voice():
