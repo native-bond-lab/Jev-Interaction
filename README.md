@@ -17,6 +17,10 @@
 
 </div>
 
+> 🆕 **New: talk to your coding agent.** A plugin for Claude Code, Codex and DeepSeek Harness: say what you want, it
+> runs as a background task, and the voice tells you when it is done. [Get started ↓](#inside-a-coding-agent)
+
+
 <img src="docs/cover.png" alt="Jev-Interaction — full-duplex voice, turn-taking you control" width="100%">
 
 > **Built on [Jev](https://typesafe.ai).** Every turn-taking decision here is a question Jev answers in tens of

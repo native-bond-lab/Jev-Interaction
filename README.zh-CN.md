@@ -17,6 +17,9 @@
 
 </div>
 
+> 🆕 **新功能：对着编程助手说话。** Claude Code、Codex、DeepSeek Harness 插件：说出要做的事，它在后台执行，做完用语音告诉你。[开始使用 ↓](#在编程助手里用)
+
+
 <img src="docs/cover.png" alt="Jev-Interaction — 全双工语音，可控的轮次交互" width="100%">
 
 > **基于 [Jev](https://typesafe.ai)。** 这里每一个轮次决策，都是 Jev 在几十毫秒内回答的一道题。没有 Jev，就没有这个项目。
