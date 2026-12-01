@@ -49,12 +49,26 @@ INSTRUCTIONS = (
 def _progress(item: dict, *, completed: bool = False) -> str:
     kind = item.get("type")
     if kind == "command_execution":
+        command = " ".join(str(item.get("command") or "").split())
+        if command and not completed:
+            return f"running: {command[:100]}"
         return "Codex completed a command" if completed else "Codex is running a command"
     if kind == "file_change":
-        return "Codex changed files" if completed else ""
+        changes = item.get("changes") or []
+        paths = [str(change.get("path") or "") for change in changes if isinstance(change, dict) and change.get("path")]
+        if paths and not completed:
+            names = ", ".join(pathlib.Path(path).name for path in paths[:3])
+            return f"editing {names[:100]}"
+        return "Codex changed files" if completed else "Codex is changing files"
     if kind == "web_search":
+        query = " ".join(str(item.get("query") or "").split())
+        if query and not completed:
+            return f"searching the web for {query[:80]}"
         return "Codex finished searching" if completed else "Codex is searching the web"
     if kind == "mcp_tool_call":
+        tool = str(item.get("tool_name") or item.get("name") or "")
+        if tool and not completed:
+            return f"using {tool[:80]}"
         return "Codex finished using a tool" if completed else "Codex is using a tool"
     return ""
 
@@ -229,7 +243,7 @@ class CodexConnector:
                     item = event.get("item") or {}
                     update = _progress(item, completed=True)
                     if update:
-                        await self._send({"type": "progress", "text": update})
+                        await self._send({"type": "step_done"})
                     if item.get("type") == "agent_message":
                         result = str(item.get("text") or result)
                 elif kind == "turn.failed":

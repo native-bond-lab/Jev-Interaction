@@ -48,6 +48,10 @@ class Task:
     result: str = ""     # what came back, or why it failed
     news: bool = False   # it came back or asked something, and no line of the agent's has carried that yet
     given: dict = field(default_factory=dict)   # anything else its starter passed for the executor (Session.start_task)
+    steps: list[dict] = field(default_factory=list)  # observed Harness activities or an explicit plan snapshot
+    news_at: float | None = None
+    report_checked_turn: int = -1
+    report_attempted_turn: int = -1
 
     @property
     def open(self) -> bool:
@@ -56,7 +60,7 @@ class Task:
     def public(self) -> dict:
         """What a client is told about it (the `task` event)."""
         return {"id": self.id, "kind": self.kind, "about": self.about, "status": self.status, "progress": self.progress,
-                "question": self.question}
+                "steps": [dict(step) for step in self.steps], "question": self.question}
 
 
 class Tell:
@@ -69,6 +73,18 @@ class Tell:
     async def progress(self, text: str) -> None:
         """How far it has got, in a few words. Shown to the agent with its next line; nothing is said for it."""
         await self._s._task_progress(self._t, text)
+
+    async def steps(self, summary: str, steps: list[dict]) -> None:
+        """An explicit progress snapshot from an executor that has a plan; never inferred from tool calls."""
+        await self._s._task_progress(self._t, summary, steps=steps)
+
+    async def activity(self, text: str) -> None:
+        """A concrete action the Harness is performing, distinct from a high-level plan step."""
+        await self._s._task_activity(self._t, text)
+
+    async def activity_done(self) -> None:
+        """The Harness confirmed its current tool/action has ended."""
+        await self._s._task_activity_done(self._t)
 
     async def ask(self, question: str) -> str:
         """Something only the user can answer (may I run this, which of the two). The agent asks them at a moment of
@@ -140,6 +156,41 @@ def _short(text: str, n: int = 80) -> str:
     return text if len(text) <= n else text[:n - 1].rstrip() + "…"
 
 
+def progress_steps(steps: list[dict]) -> list[dict]:
+    """Keep a bounded, display-safe snapshot using only states the executor explicitly reported."""
+    if not isinstance(steps, (list, tuple)):
+        return []
+    out = []
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        text = " ".join(str(step.get("text") or "").split())
+        status = step.get("status")
+        if text and status in ("pending", "in_progress", "completed", "blocked"):
+            out.append({"text": _short(text, 160), "status": status})
+    return out[-12:]
+
+
+def activity(steps: list[dict], text: str) -> list[dict]:
+    """Append a Harness-observed action without inventing planned work or completion."""
+    text = " ".join((text or "").split())
+    if not text:
+        return steps
+    updated = [dict(step) for step in steps]
+    updated.append({"text": _short(text, 160), "status": "in_progress"})
+    return updated[-12:]
+
+
+def activity_done(steps: list[dict]) -> list[dict]:
+    """Mark only the latest explicitly active Harness action complete."""
+    updated = [dict(step) for step in steps]
+    for step in reversed(updated):
+        if step["status"] == "in_progress":
+            step["status"] = "completed"
+            break
+    return updated
+
+
 def entry(task: Task, limit: int = 1200) -> str:
     """The task's line on the call's record for what has just happened to it."""
     head = f"background task {task.id}"
@@ -165,7 +216,11 @@ def line(tasks: list[Task], clock: float, news: bool = True) -> str:
     for t in tasks:
         name = f'{t.id} {t.kind} "{_short(t.about)}"'
         if t.status == RUNNING:
-            out.append(f"{name} running {max(0, clock - t.started):.0f} s" + (f', so far: "{_short(t.progress)}"' if t.progress else ""))
+            steps = ("; steps: " + "; ".join(
+                f'{"[x]" if step["status"] == "completed" else "[>]" if step["status"] == "in_progress" else "[ ]" if step["status"] == "pending" else "[!]"} {_short(step["text"], 100)}'
+                for step in t.steps[-6:])) if t.steps else ""
+            out.append(f"{name} running {max(0, clock - t.started):.0f} s"
+                       + (f', so far: "{_short(t.progress)}"' if t.progress else "") + steps)
         elif t.status == WAITING:
             out.append(f'{name} waits on their answer: "{_short(t.question, 160)}"' + (", not asked yet" if t.news else ""))
         elif t.news and news:
