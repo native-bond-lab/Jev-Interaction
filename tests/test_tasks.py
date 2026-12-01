@@ -128,7 +128,7 @@ async def test_what_came_back_is_on_the_record_and_told_in_a_quiet():
     told = next(t for t in s.ledger.turns if "event: a background task of yours has news" in t.data_line)
     assert "has come back, not told yet" in told.data_line
     assert "off by one" in s.llm.seen[-1][-1]["content"]                 # the responder reads the result where it landed
-    assert not judge.asked                                               # telling it asked nothing of Jev
+    assert judge.asked[-1][0] == {"task_report", "task_report__r"}        # relevance is judged against the current topic
     assert "tasks:" not in s.data_line("spoke")                          # told: no longer in the line
 
 
