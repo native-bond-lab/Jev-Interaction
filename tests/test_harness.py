@@ -53,6 +53,27 @@ async def test_a_task_asked_by_voice_is_pushed_and_comes_back_with_what_the_agen
     assert not link.jobs and not link.busy
 
 
+async def test_a_fast_harness_reply_is_registered_before_its_first_progress_event():
+    """A very fast Codex/Claude turn must remain visible even when events arrive during prompt delivery."""
+    hub = H.Hub()
+    s, events, _ = scripted_session(executors={"agent": hub.executor()})
+    hub.attach(s)
+    sent = []
+    async def send(event):
+        sent.append(event)
+        await hub.event(link, {"type": "turn_start", "text": event["text"], "ours": True})
+        await hub.event(link, {"type": "progress", "text": "running a command"})
+        await hub.event(link, {"type": "turn_end", "text": "The quick check passed."})
+    link = hub.add(H.Link("Codex CLI", send))
+    task = await s.start_task("agent", "run the quick check")
+    await settle()
+    assert task is not None
+    assert s.tasks[0].progress == "running a command"
+    assert s.tasks[0].status == "done"
+    assert s.tasks[0].result == "The quick check passed."
+    assert sent == [{"type": "prompt", "task": "1", "text": "run the quick check"}]
+
+
 async def test_without_words_to_be_heard_the_last_message_comes_back_and_a_turn_already_running_is_not_mistaken_for_it():
     hub, s, events, link, sent = await desk()
     await tell(hub, link, type="progress", text="reading app.py")       # the harness is in the middle of something
