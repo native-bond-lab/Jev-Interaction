@@ -480,15 +480,19 @@ class HarnessExecutor:
                 raise RuntimeError("the harness session this task belongs to is no longer connected")
             raise RuntimeError(self.hub.selection_error())
         job = Job(task, tell, asyncio.get_running_loop().create_future())
+        was_busy, had_jobs = link.busy, bool(link.jobs)
+        # Register before prompting the connector.  A harness can acknowledge, report progress, or even finish a
+        # very short task while send() is yielding; those events must find the job or the voice loses its status.
+        link.jobs.append(job)
         waits = False
         if not given.get("observed"):
-            job.skip = 1 if link.busy and not link.jobs else 0
-            waits = link.acks and not link.busy and not link.jobs     # idle: the words should be taken at once
+            job.skip = 1 if was_busy and not had_jobs else 0
+            waits = link.acks and not was_busy and not had_jobs     # idle: the words should be taken at once
             link.turn = None                      # a turn already running is not taken up apart from this one
             self.hub.pushed.append(task.about)
-            await link.send({"type": "prompt", "task": str(task.id), "text": task.about})
-        link.jobs.append(job)
         try:
+            if not given.get("observed"):
+                await link.send({"type": "prompt", "task": str(task.id), "text": task.about})
             if waits:
                 try:
                     await asyncio.wait_for(job.taken.wait(), self.hub.TAKEN_S)
