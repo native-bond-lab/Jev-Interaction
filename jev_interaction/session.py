@@ -37,6 +37,7 @@ from . import tasks as T
 from .adapters.base import VAD, Recognizer, Responder, Segment
 from .config import Config, Pace, barge_stop_after_ms
 from .decisions import DECISIONS, Decision
+from .decisions import report as task_report
 from .judge import JevClient
 from .judge.client import probs as P
 from .judge.state import Now
@@ -881,15 +882,28 @@ class Session:
         finally:
             self._work.pop(task.id, None)
         task.status, task.result, task.ended, task.question, task.news = status, result, self.ledger.clock(), "", True
+        task.news_at, task.report_checked_turn, task.report_attempted_turn = time.monotonic(), -1, -1
         await self._task_event(task)
         await self.wake("task")
 
-    async def _task_progress(self, task: T.Task, text: str) -> None:
+    async def _task_progress(self, task: T.Task, text: str, *, steps: list[dict] | None = None) -> None:
         task.progress = " ".join((text or "").split())
+        if steps is not None:
+            task.steps = T.progress_steps(steps)
         await self._task_event(task, entry=False)     # shown with the agent's next line; not an entry, nothing is said
+
+    async def _task_activity(self, task: T.Task, text: str) -> None:
+        task.progress = " ".join((text or "").split())
+        task.steps = T.activity(task.steps, text)
+        await self._task_event(task, entry=False)
+
+    async def _task_activity_done(self, task: T.Task) -> None:
+        task.steps = T.activity_done(task.steps)
+        await self._task_event(task, entry=False)
 
     async def _task_asks(self, task: T.Task, question: str) -> None:
         task.status, task.question, task.news = T.WAITING, " ".join((question or "").split()), True
+        task.news_at, task.report_checked_turn, task.report_attempted_turn = time.monotonic(), -1, -1
         await self._task_event(task)
         await self.wake("task")
 
@@ -898,6 +912,7 @@ class Session:
         if task.status != T.WAITING:
             return
         task.status, task.question, task.news = T.RUNNING, "", False
+        task.news_at, task.report_checked_turn, task.report_attempted_turn = None, -1, -1
         if not self.closed:
             self._spawn(self._task_event(task, entry=False))
 
@@ -948,13 +963,15 @@ class Session:
             task = next((t for t in self.tasks if t.id == int(head) and t.news and t.status != T.RUNNING), None)
             if task is not None:
                 task.news = False
+                task.news_at, task.report_checked_turn, task.report_attempted_turn = None, -1, -1
                 self.rec.write("task", what="result reported aloud", id=task.id)
         else:
             await self.stop_task(int(head))
 
     async def _tasks_tick(self, now: float) -> bool:
-        """Each tick, before any question is put to Jev. A task with news and nobody making a sound: the agent tells
-        it. Asleep: nothing is asked. A task unfinished and the line quiet for Config.sleep_after_s: it goes to sleep."""
+        """Before the quiet decision, decide whether task news belongs in this quiet or should wait for the next turn."""
+        if "task_report" in self.busy:
+            return True
         if self.utt is not None or self.speaking or self.generating:
             return False                          # someone has the floor: the news rides with the next line, or waits
         # the silence is the longer of: since the last exchange, and since their own last words (a line of its own
@@ -962,18 +979,55 @@ class Session:
         quiet_s, rest_s = now - self.idle_since, max(now - self.rest_since, self.user_idle_s(now))
         waiting = (getattr(self, "user_pending", False)
                    and now - getattr(self, "user_pending_at", 0.0) < 15.0)   # an answer is owed, but not forever
-        if (any(t.news for t in self.tasks) and not self.quiet_mode() and not waiting
-                and (self.woke == "task" or quiet_s >= self.cfg.task_report_after_s)):
-            self.woke = ""
-            self.generating = True                # taken now, so no question is asked about this quiet meanwhile
-            self._spawn(self.respond("task_back"))
-            return True
+        news = [t for t in self.tasks if t.news]
+        if news and not self.quiet_mode() and not waiting:
+            forced = self.woke == "task" or any(t.status == T.WAITING for t in news)
+            expired = any(t.news_at is not None and now - t.news_at >= task_report.HOLD_S
+                          and t.report_attempted_turn != self.user_turns for t in news)
+            due = (self.woke == "task" or quiet_s >= self.cfg.task_report_after_s) and any(
+                t.report_checked_turn != self.user_turns for t in news)
+            if forced or expired:
+                self.woke = ""
+                for task in news:
+                    task.report_checked_turn = task.report_attempted_turn = self.user_turns
+                self._spawn(self.respond("task_back"))
+                return True
+            if due:
+                self._spawn(self._task_report_check(news, self.gen))
+                return True
         if self.asleep:
             return True
         if self.cfg.sleep_after_s is not None and rest_s >= self.cfg.sleep_after_s and (self.open_tasks() or self.cfg.sleep_when_idle):
             await self.sleep("task" if self.open_tasks() else "quiet")
             return True
         return False
+
+    async def _task_report_check(self, news: list[T.Task], gen: int) -> None:
+        """Ask Jev once for the current context; uncertainty or judge failure favors telling, not losing, the result."""
+        if "task_report" in self.busy:
+            return
+        self.busy.add("task_report")
+        try:
+            answers = await self._ask("task_report", task_report.QUESTION, task_report.state(self, news))
+            if (self.closed or gen != self.gen or self.utt is not None or self.speaking or self.generating
+                    or self.asleep or self.quiet_mode() or any(not task.news for task in news)):
+                return
+            moved = task_report.moved_on(answers)
+            score = round(task_report.probabilities(answers).get("moved_on", 0.0), 3)
+            if moved:
+                checked = time.monotonic()
+                for task in news:
+                    task.report_checked_turn = self.user_turns
+                    self.rec.write("task_report", action="held", id=task.id, moved_on=score,
+                                   result_age_s=round(checked - (task.news_at or checked), 1))
+                return
+            self.woke = ""
+            for task in news:
+                task.report_checked_turn = task.report_attempted_turn = self.user_turns
+            self.rec.write("task_report", action="tell", task_ids=[task.id for task in news], moved_on=score)
+            await self.respond("task_back")
+        finally:
+            self.busy.discard("task_report")
 
     # ------------------------------------------------------------------ sleep
     async def sleep(self, why: str = "task") -> bool:

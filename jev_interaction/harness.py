@@ -298,12 +298,22 @@ class Hub:
             await self._turn_start(link, e.get("text") or "", bool(e.get("ours")))
         elif kind == "turn_end":
             self._turn_end(link, e.get("text") or "", e.get("error") or "")
+            if link.jobs:
+                await link.jobs[0].tell.activity_done()
         elif kind == "progress":
             link.busy = True
-            if link.jobs and e.get("text"):
-                await link.jobs[0].tell.progress(e["text"])
+            if link.jobs and (e.get("text") or e.get("steps")):
+                if isinstance(e.get("steps"), list):
+                    await link.jobs[0].tell.steps(e.get("summary") or e.get("text") or "", e["steps"])
+                elif e.get("text"):
+                    await link.jobs[0].tell.activity(e["text"])
         elif kind == "tool_done":
             self._asks_over(link)
+            if link.jobs:
+                await link.jobs[0].tell.activity_done()
+        elif kind == "step_done":
+            if link.jobs:
+                await link.jobs[0].tell.activity_done()
         elif kind == "say":
             await self._say(link, str(e.get("task") or ""), e.get("text") or "")
         elif kind == "ask":

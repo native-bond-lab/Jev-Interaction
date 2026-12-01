@@ -121,8 +121,8 @@ class Config:
     wake_voice_ms: int = 400           # asleep, this much voice in a row wakes it
     sleep_preroll_ms: int = 1200       # asleep, the last of the audio is kept this far back and heard on waking, so the
                                        # words that woke it are not lost
-    task_report_after_s: float = 1.0   # a task's news is said into a quiet once it has lasted this long (the user may be
-                                       # about to answer the line just said)
+    task_report_after_s: float = 1.0   # a task's news is checked against the current topic once the line has been quiet
+                                       # this long (the user may be about to answer the line just said)
     task_result_chars: int = 1200      # what came back from a task is kept on the record up to this length
     judge_timeout_s: float = 3.0       # a judge answer slower than this is dropped and the decision takes its fallback
     judge_turns: int = 8               # recent turns in every Jev state

@@ -1,0 +1,45 @@
+"""Whether completed task news still belongs in the conversation right now."""
+from __future__ import annotations
+
+import time
+
+from ..judge import bailian as B
+from ..judge.client import probs as P
+
+HOLD_S = 30.0
+MOVED_ON_LINE = 0.7
+
+QUESTION = B.both("task_report", {
+    "type": "choice",
+    "instructions": ("Look at `user_latest_words`, `task_request`, `task_result` and `recent_call`. Does this result still "
+                     "answer what the user is focused on, or have they moved on to another subject?"),
+    "criteria": {
+        "still_waiting": "the result answers a request or question the user is still focused on",
+        "moved_on": "the user has clearly changed subject or is focused on something else now",
+    },
+})
+
+
+def state(session, tasks: list) -> dict:
+    """Give Jev the live topic and result separately, with recent call context for disambiguation."""
+    recent = session.ledger.recent_text(session.p.short, session.cfg.judge_turns, session.cfg.judge_turn_chars)
+    users = B.earlier_user_lines(session.ledger, session.cfg.judge_turns)
+    return {
+        "recent_call": recent,
+        "user_latest_words": users[-1] if users else "",
+        "task_request": "\n".join(f'{task.id}: {task.about}' for task in tasks),
+        "task_result": "\n".join(f'{task.id}: {task.result}' for task in tasks),
+        "seconds_since_result": round(max(0.0, time.monotonic() - min(
+            (task.news_at or time.monotonic()) for task in tasks)), 1),
+    }
+
+
+def probabilities(answers: dict) -> dict[str, float]:
+    """Merge the two option orders so the judge's first-choice bias cancels out."""
+    return P(B.merge(answers), "task_report")
+
+
+def moved_on(answers: dict) -> bool:
+    """Hold only when both order-balanced answers strongly agree the user changed topics."""
+    p = probabilities(answers)
+    return p.get("moved_on", 0.0) >= MOVED_ON_LINE and p.get("moved_on", 0.0) > p.get("still_waiting", 0.0)
