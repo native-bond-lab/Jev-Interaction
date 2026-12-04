@@ -137,7 +137,7 @@
     return el;
   }
   function playNext() {
-    if (current || !queue.length) { if (!current) { send({ type: 'playback', state: 'idle' }); fadeCaption('capAgent', 4000); } return; }
+    if (current || !queue.length) { if (!current) { send({ type: 'playback', state: 'idle', gen: lineGen }); fadeCaption('capAgent', 4000); } return; }
     current = queue.shift();
     current.el.onended = () => { agentCaption(capSaid); playedOf(current.gen).push(current.text); current = null; playNext(); };
     startCurrent();
@@ -156,7 +156,7 @@
         line.before = capSaid; capSaid = joinLines(capSaid, line.text);
         line.shown = 0; agentCaption(line.before, line.text);
       }
-      line.started = true; thinkingUntil = 0; send({ type: 'playback', state: 'playing' });
+      line.started = true; thinkingUntil = 0; send({ type: 'playback', state: 'playing', gen: line.gen });
     })
       .catch((e) => {
         if (current !== line) return;

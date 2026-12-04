@@ -4,18 +4,48 @@ import io
 import json
 import os
 import pathlib
+import queue
+import time
 
 import pytest
 
 from jev_interaction import harness as H
 from jev_interaction.adapters.base import Segment
 from jev_interaction.connectors import claude_code as CC
+from jev_interaction.tasks import prompt as task_prompt
 from jev_interaction.testing import scripted_session
 
 
 async def settle(n: int = 8):
     for _ in range(n):
         await asyncio.sleep(0)
+
+
+def test_a_simple_request_for_the_open_harness_is_still_sent_as_a_background_task():
+    prompt = task_prompt({"agent": H.HarnessExecutor.describe})
+
+    assert '"在当前对话里计算三加三" must be sent to the agent' in prompt
+    assert "even when the answer seems trivial" in prompt
+
+
+def test_a_status_question_uses_voice_task_progress_instead_of_spawning_another_lookup():
+    prompt = task_prompt({"agent": H.HarnessExecutor.describe})
+
+    assert "answer from that live task entry and the task events" in prompt
+    assert "Do not start another task to look up the status" in prompt
+    assert "no task was dispatched through this" in prompt
+    assert "voice call." in prompt
+    assert "what is completed and what is happening now" in prompt
+    assert "Do not invent planned or pending" in prompt and "steps from tool activity" in prompt
+    assert "Keep the task within the scope the user asked for" in prompt
+    assert "Do not broaden a focused check into unrelated repositories" in prompt
+
+
+def test_a_voice_task_keeps_the_users_follow_up_save_request_when_handed_off():
+    prompt = task_prompt({"agent": H.HarnessExecutor.describe})
+
+    assert "Preserve every distinct deliverable and constraint" in prompt
+    assert "saving the current conversation" in prompt
 
 
 async def desk(**hub):
@@ -45,11 +75,13 @@ async def test_a_task_asked_by_voice_is_pushed_and_comes_back_with_what_the_agen
     assert sent == [{"type": "prompt", "task": "1", "text": "fix the login test and run the suite"}]
     await tell(hub, link, type="turn_start", text='<channel source="jev" task="1">fix the login test…', ours=True)
     await tell(hub, link, type="progress", text="running: npm test")
-    assert s.tasks[0].progress == "running: npm test" and len(s.tasks) == 1
+    assert s.tasks[0].progress == "running the relevant tests" and len(s.tasks) == 1
+    assert s.tasks[0].steps == [{"text": "running the relevant tests", "status": "in_progress"}]
     await tell(hub, link, type="say", task="1", text="Fixed. The token expiry was off by one.")
     assert s.tasks[0].status == "running"                                # the turn has not ended yet
     await tell(hub, link, type="turn_end", text="I changed auth/token.ts line 40 … (a long message)")
     assert s.tasks[0].status == "done" and s.tasks[0].result == "Fixed. The token expiry was off by one."
+    assert s.tasks[0].steps == [{"text": "running the relevant tests", "status": "completed"}]
     assert not link.jobs and not link.busy
 
 
@@ -72,6 +104,29 @@ async def test_a_fast_harness_reply_is_registered_before_its_first_progress_even
     assert s.tasks[0].status == "done"
     assert s.tasks[0].result == "The quick check passed."
     assert sent == [{"type": "prompt", "task": "1", "text": "run the quick check"}]
+
+
+async def test_a_harness_plan_snapshot_reaches_the_voice_as_a_specific_checklist():
+    hub, s, events, link, sent = await desk()
+    task = await s.start_task("agent", "fix and verify the search page")
+    await settle()
+    await tell(hub, link, type="progress", summary="Search fix is being verified", steps=[
+        {"text": "Inspect the failing route", "status": "completed"},
+        {"text": "Update the search page", "status": "completed"},
+        {"text": "Run the regression tests", "status": "in_progress"},
+        {"text": "Check the result with the user", "status": "pending"},
+    ])
+    assert task.progress == "Search fix is being verified"
+    assert task.steps == [
+        {"text": "Inspect the failing route", "status": "completed"},
+        {"text": "Update the search page", "status": "completed"},
+        {"text": "Run the regression tests", "status": "in_progress"},
+        {"text": "Check the result with the user", "status": "pending"},
+    ]
+    assert "[x] Inspect the failing route" in s.tasks_line()
+    assert "[>] Run the regression tests" in s.tasks_line()
+    assert "[ ] Check the result with the user" in s.tasks_line()
+    assert events[-1]["steps"] == task.steps
 
 
 async def test_without_words_to_be_heard_the_last_message_comes_back_and_a_turn_already_running_is_not_mistaken_for_it():
@@ -201,6 +256,31 @@ def test_claude_codes_hooks_as_the_hubs_events():
     assert filled["tool_input"] == {"command": "npm test"}               # a field the hook did not have counts as empty
 
 
+def test_codex_progress_summarizes_commands_and_names_the_file_it_is_editing():
+    from jev_interaction.connectors import codex
+
+    assert codex._progress({"type": "command_execution", "command": "pytest tests/test_search.py -q"}) == (
+        "running the relevant tests")
+    assert codex._progress({"type": "command_execution"}) == "working through the task"
+    assert codex._progress({"type": "file_change", "changes": [{"path": "src/search.py"}]}) == "editing search.py"
+
+
+def test_voice_codex_tasks_use_a_writable_sandbox_and_valid_disabled_plugin_config():
+    import sys
+
+    from jev_interaction.connectors import codex
+
+    c = codex.CodexConnector("/work/app", codex_bin="codex")
+    c.threads["follow-up"] = "thread-1"
+    for argv in (c._argv("new-task"), c._argv("follow-up")):
+        assert 'sandbox_mode="workspace-write"' in argv
+        assert f"mcp_servers.{codex.MCP_NAME}.command={json.dumps(sys.executable)}" in argv
+        assert (f"mcp_servers.{codex.MCP_NAME}.args="
+                f"{json.dumps(['-m', 'jev_interaction.cli', 'connect', 'codex'])}") in argv
+        assert f"mcp_servers.{codex.MCP_NAME}.enabled=false" in argv
+        assert "--skip-git-repo-check" in argv
+
+
 class FakeHubSocket:
     def __init__(self):
         self.got = []
@@ -258,6 +338,7 @@ with open(os.environ["JEV_FAKE_CODEX_LOG"], "a", encoding="utf-8") as f:
     f.write(json.dumps({"argv": sys.argv[1:], "prompt": prompt}) + "\\n")
 print(json.dumps({"type": "thread.started", "thread_id": "thread-1"}), flush=True)
 print(json.dumps({"type": "item.started", "item": {"type": "command_execution"}}), flush=True)
+print(json.dumps({"type": "item.completed", "item": {"type": "command_execution"}}), flush=True)
 print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "The check passed."}}), flush=True)
 print(json.dumps({"type": "turn.completed"}), flush=True)
 """)
@@ -285,16 +366,20 @@ print(json.dumps({"type": "turn.completed"}), flush=True)
     assert "--cd" in invocations[0]["argv"]
     assert invocations[0]["argv"][invocations[0]["argv"].index("--cd") + 1] == c.cwd
     assert invocations[0]["prompt"] == "inspect the failing route"
-    assert invocations[1]["argv"][:3] == ["exec", "resume", "--json"]
+    resume = invocations[1]["argv"].index("resume")
+    assert invocations[1]["argv"][:2] == ["exec", "--json"]
     assert invocations[1]["argv"][invocations[1]["argv"].index("--cd") + 1] == c.cwd
-    assert invocations[1]["argv"][-2] == "thread-1"
+    assert invocations[1]["argv"].index("--cd") < resume
+    assert invocations[1]["argv"][resume + 1] == "thread-1"
     assert invocations[1]["prompt"] == "also verify the response status"
     assert hub.got == [
         {"type": "turn_start", "text": "inspect the failing route", "ours": True},
-        {"type": "progress", "text": "Codex is running a command"},
+        {"type": "progress", "text": "working through the task"},
+        {"type": "step_done"},
         {"type": "turn_end", "text": "The check passed."},
         {"type": "turn_start", "text": "also verify the response status", "ours": True},
-        {"type": "progress", "text": "Codex is running a command"},
+        {"type": "progress", "text": "working through the task"},
+        {"type": "step_done"},
         {"type": "turn_end", "text": "The check passed."},
     ]
     await c.stop()
@@ -646,6 +731,223 @@ async def test_the_local_call_plays_lines_in_order_and_says_what_was_heard_when_
     assert out.send(8) == b"\x01\x02" * 8 and out.send(8) == b"\x01\x02" * 2 + b"\x00" * 12     # silence when it runs dry
 
 
+def test_the_first_tts_chunk_reaches_the_decoder_without_waiting_for_a_full_read():
+    from jev_interaction.local import _ChunkSource
+
+    pieces, status = queue.Queue(), {}
+    source = _ChunkSource(pieces, status, timeout=0.03)
+    pieces.put(b"first audible chunk")
+    started = time.monotonic()
+
+    assert source.read(64_000) == b"first audible chunk"
+    assert time.monotonic() - started < 0.2
+
+    assert source.read(64_000) == b""
+    assert status["error"] == "timed out waiting for the next audio chunk"
+
+
+def test_a_short_final_tts_chunk_is_not_truncated_when_the_decoder_reads_in_smaller_blocks():
+    from jev_interaction.local import _ChunkSource
+
+    pieces, status = queue.Queue(), {}
+    source = _ChunkSource(pieces, status, timeout=0.03)
+    pieces.put(b"abcdefghij")
+    pieces.put(None)
+
+    assert source.read(4) == b"abcd"
+    assert source.read(4) == b"efgh"
+    assert source.read(4) == b"ij"
+    assert source.read(4) == b""
+
+
+def test_a_tts_first_chunk_is_decoded_before_the_rest_of_the_response_arrives():
+    import array
+    import math
+    import wave
+
+    miniaudio = pytest.importorskip("miniaudio")
+    from jev_interaction.local import RATE, _streamable_source
+
+    pcm = array.array("h", (int(6000 * math.sin(i * 0.08)) for i in range(RATE))).tobytes()
+    encoded = io.BytesIO()
+    with wave.open(encoded, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(RATE)
+        wav.writeframes(pcm)
+
+    pieces, status = queue.Queue(), {}
+    payload = encoded.getvalue()
+    pieces.put(payload[:8192])
+    source = _streamable_source(miniaudio, pieces, status, timeout=0.05)
+    stream = miniaudio.stream_any(source, source_format=miniaudio.FileFormat.WAV, nchannels=1,
+                                  sample_rate=RATE, frames_to_read=512)
+    started = time.monotonic()
+
+    first = next(stream)
+
+    assert len(first) == 512
+    assert any(first)
+    assert time.monotonic() - started < 0.2
+
+    pieces.put(payload[8192:])
+    pieces.put(None)
+    assert any(any(chunk) for chunk in stream)
+    assert not status.get("error")
+    source.close()
+
+
+async def test_a_tts_stream_that_stalls_after_its_first_chunk_retries_and_releases_the_next_reply(monkeypatch):
+    from jev_interaction.local import LocalCall
+
+    class Recorder:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event, **data):
+            self.events.append({"event": event, **data})
+
+    class Response:
+        headers = {"content-type": "audio/pcm;rate=24000"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def _pieces(self):
+            yield b"\x01\x00" * 2400
+            await asyncio.Future()
+
+        def aiter_bytes(self):
+            return self._pieces()
+
+    class HTTP:
+        def __init__(self):
+            self.requests = 0
+
+        def stream(self, *_args, **_kwargs):
+            self.requests += 1
+            return Response()
+
+    recorder = Recorder()
+    call_ = LocalCall(1, profile="pet", language="en", recorder=recorder)
+    call_.LINE_IDLE_BUDGET_S = 0.1
+    call_.NEXT_CHUNK_TIMEOUT_S = 0.05
+    http, started = HTTP(), time.monotonic()
+    call_.lines.put_nowait({"gen": 1, "text": "The first line.", "audio": "/tts/1"})
+    worker = asyncio.create_task(call_._play(http))
+    try:
+        for _ in range(100):
+            if http.requests == 2 and call_.current is None:
+                break
+            await asyncio.sleep(0.01)
+
+        assert http.requests == 2
+        assert call_.current is None
+        assert time.monotonic() - started < 1.0
+        assert [event["what"] for event in recorder.events if event["event"] == "tts_playback"] == [
+            "attempt failed", "retry", "attempt failed", "line ended without audio"]
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+async def test_an_interrupted_tts_line_is_logged_as_cancelled_not_as_playback_failure():
+    from jev_interaction.local import LocalCall
+
+    class Recorder:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event, **data):
+            self.events.append({"event": event, **data})
+
+    recorder = Recorder()
+    call_ = LocalCall(1, profile="pet", language="en", recorder=recorder)
+    pieces = queue.Queue()
+    interrupted = asyncio.Event()
+
+    async def pending_fetch():
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            interrupted.set()
+            raise
+
+    fetch = asyncio.create_task(pending_fetch())
+    await asyncio.sleep(0)
+    call_.current = {"text": "The user interrupted this line.", "chunks": pieces, "fetch_task": fetch}
+    call_._drop(reason="user_interruption")
+    await asyncio.wait_for(interrupted.wait(), timeout=0.2)
+
+    assert pieces.get_nowait() is None
+    assert recorder.events == [{
+        "event": "tts_playback", "what": "cancelled", "reason": "user_interruption",
+        "text": "The user interrupted this line.",
+    }]
+    assert call_.current is None and call_.speaker.waiting() == 0
+
+
+async def test_a_line_interrupted_while_waiting_for_playback_is_not_also_logged_as_stalled(monkeypatch):
+    import sys
+    import types
+
+    from jev_interaction.local import LocalCall
+
+    class Recorder:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event, **data):
+            self.events.append({"event": event, **data})
+
+    class Response:
+        headers = {"content-type": "audio/pcm;rate=24000"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def _pieces(self):
+            yield b"\x01\x00" * 2400
+
+        def aiter_bytes(self):
+            return self._pieces()
+
+    class HTTP:
+        def stream(self, *_args, **_kwargs):
+            return Response()
+
+    recorder = Recorder()
+    call_ = LocalCall(1, profile="pet", language="en", recorder=recorder)
+
+    async def interrupt_while_playing(mine, status):
+        call_._drop(reason="user_interruption")
+        return False
+
+    call_._wait_for_playback = interrupt_while_playing
+    monkeypatch.setitem(sys.modules, "miniaudio", types.SimpleNamespace(StreamableSource=object))
+    call_.lines.put_nowait({"gen": 1, "text": "The user interrupted this line.", "audio": "/tts/1"})
+    worker = asyncio.create_task(call_._play(HTTP()))
+    try:
+        for _ in range(100):
+            if recorder.events:
+                break
+            await asyncio.sleep(0.01)
+        assert recorder.events == [{
+            "event": "tts_playback", "what": "cancelled", "reason": "user_interruption",
+            "text": "The user interrupted this line.",
+        }]
+        assert call_.current is None
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
 # ---------------------------------------------------------------------- Claude Code's own model as the responder
 FAKE_CLAUDE = """#!/usr/bin/env python3
 import json, sys
@@ -832,7 +1134,6 @@ out.gone = await fetch(hub.replace('ws://', 'http://').replace('/harness/ws', '/
 console.log(JSON.stringify(out))
 process.exit(0)
 """
-
 
 def test_deepseek_harness_plugin_sets_up_starts_and_stops_the_call_server(tmp_path):
     """The plugin as DeepSeek Harness loads it, against the real call server and a stand-in for the harness: the

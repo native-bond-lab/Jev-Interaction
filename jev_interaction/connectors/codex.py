@@ -10,6 +10,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import shutil
 import signal
 import subprocess
@@ -28,6 +29,10 @@ TASK_TIMEOUT_S = 1800.0
 RECONNECT_S = 2.0
 POST_TURN_EXIT_S = 0.5
 MCP_NAME = os.getenv("JEV_CODEX_MCP_NAME", "jev-interaction")
+WINDOWS_RUNTIME_FAILURES = (
+    "app runtime provisioning service is unavailable",
+    "registered Core process has no package identity",
+)
 
 START = {"name": "start", "description": "Start the voice call and connect Codex CLI as a task executor.",
          "inputSchema": {"type": "object", "properties": {}}}
@@ -51,8 +56,17 @@ def _progress(item: dict, *, completed: bool = False) -> str:
     if kind == "command_execution":
         command = " ".join(str(item.get("command") or "").split())
         if command and not completed:
-            return f"running: {command[:100]}"
-        return "Codex completed a command" if completed else "Codex is running a command"
+            lowered = command.lower()
+            if re.search(r"\b(?:pytest|jest|vitest|unittest|cargo test|go test)\b", lowered):
+                return "running the relevant tests"
+            if re.search(r"\b(?:rg|grep|findstr|select-string)\b", lowered):
+                return "searching the relevant code"
+            if re.search(r"\b(?:git status|git diff|git log|git show)\b", lowered):
+                return "checking code changes and history"
+            if re.search(r"\b(?:get-content|cat|sed|type)\b", lowered):
+                return "reviewing the relevant files"
+            return "working through the task"
+        return "Codex completed a command" if completed else "working through the task"
     if kind == "file_change":
         changes = item.get("changes") or []
         paths = [str(change.get("path") or "") for change in changes if isinstance(change, dict) and change.get("path")]
@@ -71,6 +85,14 @@ def _progress(item: dict, *, completed: bool = False) -> str:
             return f"using {tool[:80]}"
         return "Codex finished using a tool" if completed else "Codex is using a tool"
     return ""
+
+
+def _windows_sandbox_args(platform: str | None = None) -> list[str]:
+    platform = platform or sys.platform
+    if platform == "win32":
+        # Prefer the Windows sandbox runtime that avoids legacy provisioning failures when available.
+        return ["-c", "features.prefer_mxc=true"]
+    return []
 
 
 class CodexConnector:
@@ -199,11 +221,15 @@ class CodexConnector:
         command = self._command()
         if not command:
             raise RuntimeError("Codex CLI was not found; install it or set JEV_CODEX_BIN")
-        common = ["--json", "-c", f"mcp_servers.{MCP_NAME}.enabled=false", "--cd", self.cwd]
+        server = f"mcp_servers.{MCP_NAME}"
+        common = ["--json", *_windows_sandbox_args(), "-c", f"{server}.command={json.dumps(sys.executable)}",
+                  "-c", f"{server}.args={json.dumps(['-m', 'jev_interaction.cli', 'connect', 'codex'])}",
+                  "-c", f"{server}.enabled=false", "-c", 'sandbox_mode="workspace-write"', "--cd", self.cwd,
+                  "--skip-git-repo-check"]
         thread_id = self.threads.get(task_id)
         if thread_id:
-            return [*command, "exec", "resume", *common, thread_id, "-"]
-        return [*command, "exec", *common, "--skip-git-repo-check", "-"]
+            return [*command, "exec", *common, "resume", thread_id, "-"]
+        return [*command, "exec", *common, "-"]
 
     async def _execute(self, task_id: str, prompt: str) -> None:
         options = {"stdin": asyncio.subprocess.PIPE, "stdout": asyncio.subprocess.PIPE,
@@ -236,11 +262,19 @@ class CodexConnector:
                 if kind == "thread.started" and event.get("thread_id"):
                     self.threads[task_id] = str(event["thread_id"])
                 elif kind == "item.started":
-                    update = _progress(event.get("item") or {})
+                    item = event.get("item") or {}
+                    update = _progress(item)
                     if update:
                         await self._send({"type": "progress", "text": update})
                 elif kind == "item.completed":
                     item = event.get("item") or {}
+                    if item.get("type") == "command_execution" and item.get("status") == "failed":
+                        output = str(item.get("aggregated_output") or "")
+                        if any(message in output for message in WINDOWS_RUNTIME_FAILURES):
+                            raise RuntimeError(
+                                "Codex's Windows execution runtime is unavailable. "
+                                "Provision the Windows sandbox with Codex's elevated setup, then retry the task."
+                            )
                     update = _progress(item, completed=True)
                     if update:
                         await self._send({"type": "step_done"})
@@ -270,6 +304,8 @@ class CodexConnector:
                 raise RuntimeError(f"Codex CLI exited with status {process.returncode} before completing the task")
             if not result.strip():
                 raise RuntimeError("Codex completed the turn without a final response")
+            if task_id in self.cancelled:
+                return
             await self._send({"type": "turn_end", "text": result})
         finally:
             if process.returncode is None:
@@ -306,8 +342,14 @@ class CodexConnector:
                 pass
 
     async def start(self) -> str:
-        if self.on and self.hub is not None:
-            return "Voice interaction is already on."
+        if self.on:
+            if self.hub is not None:
+                return "Voice interaction is already on."
+            if self.worker is None or self.worker.done():
+                self.worker = asyncio.create_task(self._work())
+            if self.reconnector is None or self.reconnector.done():
+                self.reconnector = asyncio.create_task(self._reconnect())
+            return "Voice interaction is reconnecting."
         if not self._command():
             return "Codex CLI was not found. Install it or set JEV_CODEX_BIN to its executable path."
         url, why = await asyncio.to_thread(self.service.start)

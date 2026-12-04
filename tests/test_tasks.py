@@ -2,6 +2,8 @@
 import asyncio
 import time
 
+import pytest
+
 from jev_interaction import FunctionExecutor
 from jev_interaction import tasks as T
 from jev_interaction.adapters.base import Segment
@@ -26,6 +28,12 @@ async def idle(s, ago: float = 0.0):
     """The client finished playing; `ago`: that long ago."""
     await s.on_client({"type": "playback", "state": "idle"})
     s.idle_since = s.rest_since = time.monotonic() - ago
+
+
+async def play_reply(s):
+    gen = s.gen
+    await s.on_client({"type": "playback", "state": "playing", "gen": gen})
+    await s.on_client({"type": "playback", "state": "idle", "gen": gen})
 
 
 def lines(events) -> list[str]:
@@ -124,12 +132,263 @@ async def test_what_came_back_is_on_the_record_and_told_in_a_quiet():
     await s.tick()
     await settle()
     assert lines(events) == ["The test passes now: the token expiry was off by one."]
+    assert s.tasks[0].news                         # generating a line is not proof the user heard it
+    await play_reply(s)
     assert not s.tasks[0].news
     told = next(t for t in s.ledger.turns if "event: a background task of yours has news" in t.data_line)
     assert "has come back, not told yet" in told.data_line
     assert "off by one" in s.llm.seen[-1][-1]["content"]                 # the responder reads the result where it landed
     assert judge.asked[-1][0] == {"task_report", "task_report__r"}        # relevance is judged against the current topic
     assert "tasks:" not in s.data_line("spoke")                          # told: no longer in the line
+
+
+async def test_a_finished_task_is_told_when_jev_says_the_user_is_still_waiting_for_it():
+    answers = {"task_report": {"still_waiting": 0.9, "moved_on": 0.1},
+               "task_report__r": {"still_waiting": 0.9, "moved_on": 0.1}}
+    s, events, judge, ex = make(answers)
+    await s.start_task("agent", "check the deployment")
+    await settle()
+    ex.finish(1, "The deployment is healthy.")
+    await settle()
+    s.llm.out = ("The deployment is healthy.", "/reported 1")
+    s.idle_since = time.monotonic() - 2
+    await s.tick()
+    await settle()
+    assert lines(events) == ["The deployment is healthy."]
+    assert s.tasks[0].news
+    await play_reply(s)
+    assert not s.tasks[0].news
+    assert judge.asked[-1][0] == {"task_report", "task_report__r"}
+
+
+async def test_a_finished_task_waits_when_the_user_changed_subject_and_is_rechecked_after_the_next_turn():
+    answers = {"task_report": {"still_waiting": 0.05, "moved_on": 0.95},
+               "task_report__r": {"still_waiting": 0.05, "moved_on": 0.95}}
+    s, events, judge, ex = make(answers)
+    await s.start_task("agent", "check the deployment")
+    await settle()
+    ex.finish(1, "The deployment is healthy.")
+    await settle()
+    s.idle_since = time.monotonic() - 2
+    await s.tick()
+    await settle()
+    task = s.tasks[0]
+    assert task.news and task.report_checked_turn == s.user_turns and not lines(events)
+    await s.tick()                                                       # same topic: do not ask Jev again every tick
+    await settle()
+    assert len(judge.asked) == 1 and task.news
+
+    s.llm.out = ("It's sunny today.",)
+    await s.on_segment(Segment("What is the weather like?"))
+    await s.respond("spoke")
+    await idle(s)
+    judge.answers = {"task_report": {"still_waiting": 0.95, "moved_on": 0.05},
+                     "task_report__r": {"still_waiting": 0.95, "moved_on": 0.05}}
+    s.llm.out = ("The deployment is healthy.", "/reported 1")
+    s.idle_since = time.monotonic() - 2
+    await s.tick()
+    await settle()
+    assert len(judge.asked) == 2
+    assert lines(events) == ["It's sunny today.", "The deployment is healthy."]
+    assert task.news
+    await play_reply(s)
+    assert not task.news
+
+
+async def test_a_deferred_task_result_is_not_held_past_its_hard_limit():
+    s, events, _, ex = make()
+    await s.start_task("agent", "check the deployment")
+    await settle()
+    ex.finish(1, "The deployment is healthy.")
+    await settle()
+    task = s.tasks[0]
+    task.news_at = time.monotonic() - 31
+    s.idle_since = time.monotonic() - 2
+    s.llm.out = ("The deployment is healthy.", "/reported 1")
+    await s.tick()
+    await settle()
+    assert lines(events) == ["The deployment is healthy."] and task.news
+    await play_reply(s)
+    assert not task.news
+
+
+async def test_a_task_result_is_not_repeated_in_the_same_quiet_when_the_voice_omits_reported():
+    s, events, _, ex = make()
+    await s.start_task("agent", "check the deployment")
+    await settle()
+    ex.finish(1, "The deployment is healthy.")
+    await settle()
+    s.llm.out = ("The deployment is healthy.",)                 # the result was spoken, but /reported was omitted
+    s.idle_since = time.monotonic() - 2
+    await s.tick()
+    await settle()
+    assert lines(events) == ["The deployment is healthy."] and s.tasks[0].news
+    await idle(s, ago=10)
+    await s.tick()
+    await settle()
+    assert lines(events) == ["The deployment is healthy."] and s.tasks[0].news
+
+
+async def test_a_progress_question_can_read_completed_and_current_harness_actions():
+    s, events, _, ex = make()
+    await s.start_task("agent", "fix the search page")
+    await settle()
+    tell = ex.tells[1]
+    await tell.activity("reading src/search.py")
+    await tell.activity_done()
+    await tell.activity("running the focused search tests")
+    progress = s.tasks_line()
+    assert '[x] reading src/search.py' in progress
+    assert '[>] running the focused search tests' in progress
+    assert '[ ]' not in progress                                        # observed actions are not invented future work
+    await tell.steps("Implement and verify the search fix", [
+        {"text": "Inspect the failing search path", "status": "completed"},
+        {"text": "Update the search behavior", "status": "in_progress"},
+        {"text": "Run the regression suite", "status": "pending"},
+    ])
+    assert s.tasks[0].progress == "Implement and verify the search fix"
+    assert s.tasks[0].steps[-1] == {"text": "Run the regression suite", "status": "pending"}
+    assert "steps" in T.prompt({"agent": ex.describe})
+
+
+async def test_repeated_harness_progress_is_merged_into_one_current_step():
+    s, events, _, ex = make()
+    await s.start_task("agent", "verify the audio fix")
+    await settle()
+    tell = ex.tells[1]
+    task_events = lambda: [event for event in events if event.get("type") == "task"]  # noqa: E731
+    before = len(task_events())
+
+    await tell.activity("running the focused audio tests")
+    after_first = len(task_events())
+    await tell.activity("running the focused audio tests")
+    assert len(task_events()) == after_first
+    assert after_first == before + 1
+
+    await tell.activity("checking the interruption case")
+    assert s.tasks[0].steps == [
+        {"text": "running the focused audio tests", "status": "completed"},
+        {"text": "checking the interruption case", "status": "in_progress"},
+    ]
+    after_change = len(task_events())
+    await tell.activity_done()
+    after_done = len(task_events())
+    await tell.activity_done()
+
+    assert len(task_events()) == after_done == after_change + 1
+    assert s.tasks[0].steps[-1] == {"text": "checking the interruption case", "status": "completed"}
+
+
+async def test_a_repeated_harness_action_after_tool_completion_reopens_the_same_step():
+    s, _, _, ex = make()
+    await s.start_task("agent", "inspect the search handler")
+    await settle()
+    tell = ex.tells[1]
+
+    await tell.activity("reading src/search.py")
+    await tell.activity_done()
+    await tell.activity("reading src/search.py")
+
+    assert s.tasks[0].steps == [{"text": "reading src/search.py", "status": "in_progress"}]
+
+
+async def test_a_tool_name_is_not_reported_as_a_specific_progress_step():
+    s, _, _, ex = make(language="zh")
+    await s.start_task("agent", "record the current conversation position")
+    await settle()
+    tell = ex.tells[1]
+
+    await tell.activity("using pwsh")
+    await tell.activity_done()
+    await tell.activity("using pwsh")
+
+    assert s.tasks[0].progress == "working through the task"
+    assert s.tasks[0].steps == []
+    assert "pwsh" not in s.tasks_line()
+    assert T.status_answer("嗯咱现在做到哪里啊", s.tasks, "zh") == (
+        "还没完成，编程助手目前只报告仍在处理，没有提供具体步骤。")
+
+
+@pytest.mark.parametrize("question", [
+    "你能告诉我他的进步吗他具体到哪一步了",
+    "他怎么说",
+])
+async def test_a_natural_question_about_the_agents_current_step_uses_live_task_state(question):
+    s, events, _, ex = make(language="zh")
+    await s.start_task("agent", "inspect the current audio issue")
+    await settle()
+    await ex.tells[1].activity("using pwsh")
+    s.llm.out = ("已经查完了，没发现问题。",)
+    calls = len(s.llm.seen)
+
+    await s.on_segment(Segment(question))
+    await s.respond("spoke")
+
+    assert lines(events) == ["还没完成，编程助手目前只报告仍在处理，没有提供具体步骤。"]
+    assert len(s.llm.seen) == calls
+    assert s.tasks[0].status == "running" and not s.tasks[0].result
+
+
+async def test_a_running_task_is_never_reported_complete_when_the_user_asks_if_it_is_done():
+    s, events, _, ex = make(language="zh")
+    await s.start_task("agent", "check whether the duplicate reply back case is complete")
+    await settle()
+    await ex.tells[1].steps("Reviewing the regression", [
+        {"text": "Read the existing case", "status": "completed"},
+        {"text": "Check the current implementation", "status": "in_progress"},
+    ])
+    s.llm.out = ("已经完成，没发现问题。",)
+    calls = len(s.llm.seen)
+
+    await s.on_segment(Segment("这个 back case 翻好了吗？"))
+    await s.respond("spoke")
+
+    assert lines(events) == ["还没完成，已完成查看 the existing case，现在在检查 the current implementation。"]
+    assert len(s.llm.seen) == calls
+    assert s.tasks[0].status == "running" and not s.tasks[0].result
+    assert T.status_answer("帮我完成新的搜索任务", s.tasks, "zh") is None
+
+
+async def test_a_completed_result_answered_by_a_status_question_is_not_reported_again_later():
+    s, events, _, ex = make(language="zh")
+    await s.start_task("agent", "check whether the deployment is healthy")
+    await settle()
+    ex.finish(1, "The deployment is healthy.")
+    await settle()
+    assert s.tasks[0].news
+
+    await s.on_segment(Segment("这个任务完成了吗？"))
+    await s.respond("spoke")
+
+    assert lines(events) == ["已经完成。结果是：The deployment is healthy."]
+    assert s.tasks[0].news
+    await play_reply(s)
+    assert not s.tasks[0].news
+    assert len(s.llm.seen) == 0
+
+
+async def test_a_task_progress_question_names_current_work_without_repeating_shell_commands_or_paths():
+    s, events, _, ex = make(language="zh")
+    await s.start_task("agent", "inspect the deployment")
+    await settle()
+    await ex.tells[1].progress(
+        'running: /bin/zsh -lc "kubectl get pods; rg -n timeout /home/alice/project/service.py"')
+    assert s.tasks[0].progress == "searching the relevant code"
+    await ex.tells[1].steps("Checking service health", [
+        {"text": 'running: /bin/zsh -lc "git -C /home/alice/project status --short"', "status": "completed"},
+        {"text": "reading C:\\Users\\Alice\\project\\health.py", "status": "in_progress"},
+    ])
+
+    assert s.tasks[0].progress == "Checking service health"
+    assert s.tasks[0].steps == [
+        {"text": "checking code changes and history", "status": "completed"},
+        {"text": "reading health.py", "status": "in_progress"},
+    ]
+    assert "/bin/zsh" not in s.tasks_line() and "/home/alice" not in s.tasks_line()
+    assert "C:\\Users\\Alice" not in s.tasks_line()
+    assert "kubectl" not in s.tasks_line()
+    assert T.status_answer("现在进度怎么样？", s.tasks, "zh") == "还没完成，已完成核对代码变更，现在在查看 health.py。"
+    assert not lines(events)
 
 
 async def test_news_that_lands_while_the_user_talks_rides_with_the_reply_to_them():
@@ -145,7 +404,9 @@ async def test_news_that_lands_while_the_user_talks_rides_with_the_reply_to_them
     assert not lines(events) and s.tasks[0].news and not s.asleep
     s.llm.out = ("Fixed; the token expiry was off by one.", "/reported 1")
     await s.respond("spoke")
-    assert "has come back, not told yet" in s.ledger.turns[-2].data_line and not s.tasks[0].news
+    assert "has come back, not told yet" in s.ledger.turns[-2].data_line and s.tasks[0].news
+    await play_reply(s)
+    assert not s.tasks[0].news
 
 
 async def test_an_unrelated_reply_does_not_clear_a_task_result_the_user_has_not_heard():
@@ -200,7 +461,9 @@ async def test_a_task_asks_the_user_and_the_agent_passes_the_answer_on():
     await idle(s, ago=2.0)
     await s.tick()
     await settle()
-    assert lines(events) == ["It wants to delete the build folder. Okay?"] and not task.news and task.status == "waiting"
+    assert lines(events) == ["It wants to delete the build folder. Okay?"] and task.news and task.status == "waiting"
+    await play_reply(s)
+    assert not task.news
     await idle(s)
     s.llm.out = ("Okay.", "/tell 1: yes, go ahead")
     await s.on_segment(Segment("Yes, go ahead."))
@@ -313,16 +576,29 @@ async def test_the_users_voice_wakes_it_and_the_words_that_woke_it_are_heard():
     assert s.woke == "" and s.utt.text == "How is it going?"
 
 
-async def test_a_sound_with_no_words_after_it_puts_it_back_to_sleep_with_nothing_asked():
+async def test_a_noise_wake_gets_a_repeat_prompt_when_asr_returns_no_words():
     s, events, judge, ex, heard = await asleep_with_a_task()
+    s.speak_language = "zh"
     s.vad.voice = True
     await s.on_audio(FRAME)
     await s.on_audio(FRAME)
     assert not s.asleep
     s.vad.voice = False
-    for _ in range(8):                                                   # 1.6 s of quiet and no words: it was a noise
+    for _ in range(8):                                                   # 1.6 s of quiet: ASR may still be closing the words
         await s.on_audio(FRAME)
-    assert s.asleep and events[-1] == {"type": "sleep", "why": "no words"} and not judge.asked
+    assert not s.asleep and s.utt is None and s.woke == "voice" and not judge.asked
+
+    async def all_frames_sent():
+        while len(heard) < 10:
+            await asyncio.sleep(0.001)
+
+    await asyncio.wait_for(all_frames_sent(), timeout=1.0)
+    assert heard == [6400] * 10
+
+    s.woke_at = time.monotonic() - s.ASR_WAKE_GRACE_S - 0.1
+    await s.tick()
+    assert not s.asleep and not judge.asked
+    assert lines(events)[-1] == "刚才没听清，你再说一遍？"
 
 
 async def test_a_task_coming_back_wakes_it_and_the_news_is_told_at_once():
@@ -333,7 +609,9 @@ async def test_a_task_coming_back_wakes_it_and_the_news_is_told_at_once():
     assert not s.asleep and {"type": "wake", "why": "task"} in events
     await s.tick()
     await settle()
-    assert lines(events) == ["Fixed."] and not s.tasks[0].news
+    assert lines(events) == ["Fixed."] and s.tasks[0].news
+    await play_reply(s)
+    assert not s.tasks[0].news
 
 
 async def test_the_client_can_put_it_to_sleep_and_wake_it():

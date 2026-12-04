@@ -60,6 +60,8 @@ class Event:
 EVENTS: dict[str, Event] = {
     "pickup": Event("the call was just picked up"),
     "spoke": Event("they spoke", answers_user=True),
+    "no_words": Event("the call woke on a voice but the recognizer found no words; ask them to repeat in one short line",
+                      max_tokens=60),
     "called": Event("they called for you; answer at once in a short line", answers_user=True, max_tokens=60),
     "trailed": Event("they said this and have now been silent for {quiet_s:.0f} s; it is not clear they had finished",
                      answers_user=True),
