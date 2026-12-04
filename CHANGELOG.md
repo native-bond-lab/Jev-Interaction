@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **What you say reaches the session even when it is not in `listen`.** Claude Code and Codex hand the voice its words
+  through an MCP tool, so a task asked for while the session was working used to sit in the queue until the model called
+  `listen` again -- in practice it never arrived. Those words are now typed into the session's own input box
+  (`connectors/keyboard.py`: the Windows console input buffer, or a terminal's tty, as `tmux send-keys` does), so they
+  come to the session as a message from the user and the work starts at once; a `listen` that is waiting still gets them
+  through the tool. `JEV_INJECT=0` turns typing off, `JEV_INJECT_HINT=1` adds the line that makes Codex end the task with
+  `say` (its hooks are not trusted yet). Checked with the connector's tests and with a live console (the keys typed
+  into a separate `cmd` console ran the command); not yet through Codex or Claude Code themselves.
+- **Codex's `listen` no longer waits.** Codex runs a tool call inside an `exec` sandbox cell that drops the result of
+  anything that blocks (`yield_time_ms` defaults to 30 s), so a waiting `listen` never came back to the model: the task
+  sat in the call server while the session saw nothing. In a Codex session `listen` now only confirms that voice is on
+  (and says so), and every task is typed into the session's own input box as it is spoken, arriving as a message from
+  the user with a task number. Claude Code is unchanged: its `listen` still waits, and only words that arrive while no
+  `listen` is waiting are typed in.
 - **Voice interaction from inside Codex.** A plugin (`connectors/codex/`, from this repository's marketplace:
   `codex plugin marketplace add native-bond-lab/Jev-Interaction`): `$interaction` puts the session in the loop of
   `listen`, the work, `say`; `$interaction-stop` ends it. It is the same server as Claude Code's

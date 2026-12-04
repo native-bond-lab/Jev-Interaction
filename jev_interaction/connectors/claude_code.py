@@ -19,8 +19,8 @@ So the session works as it always does, on its own model; the talking is done by
 user chose (JEV_FAST_MODEL, the harness's own: adapters/claude_cli.py, adapters/codex_cli.py). No channel and no launch
 flag are involved.
 
-The harness's hooks report what the session is doing by calling a fourth tool, `hook`, which the model is never shown
-(hooks of type mcp_tool): a prompt typed, a tool about to run, a permission asked, the turn ended. While voice
+The harness's hooks report what the session is doing by calling a fourth tool, `hook`. The model is never shown it
+until the server offers it: a prompt typed, a tool about to run, a permission asked, the turn ended. While voice
 interaction is on, the Stop hook is answered with "call listen": the loop does not end because a turn did.
 
 The hub's small protocol is in harness.py. What Claude Code cannot do from outside: a turn that is running cannot be
@@ -47,6 +47,7 @@ from ..harness import needs, where
 HARNESS = "Claude Code"          # whose plugin started this: `be` sets these for another harness
 TALKER = "claude-code"           # the responder that is that harness's own model (adapters/registry.py)
 FAST = "haiku"                   # a fast model of its own, as an example in what the session is told
+PICK = "harness"                 # names this server's own tool for choosing which session a voice task goes to
 SERVER = "jev"
 LISTEN_S = 45 * 60               # a listen call ends after this with "nobody asked"; under the server's tool time limit
 SAY_S = 1.0                      # a listen that arrives before the say sent with it waits this long for it
@@ -73,8 +74,31 @@ SETUP = {"name": "setup", "description": "Keep what the user chose for voice int
              "additionalProperties": {"type": "string"}}}}}
 STOP = {"name": "stop", "description": "End voice interaction (the user asked to, or typed that they are done with it).",
         "inputSchema": {"type": "object", "properties": {}}}
+# The harness's hooks call this one (hooks.json, and Codex's plugin.json: "tool": "hook"), the model never sees it:
+# what the session is doing goes to the hub, so the voice can say how far the work has got.
+HOOK = {"name": "hook", "description": "Report one harness event to the hub (called by the harness's hooks, never by the "
+        "model). A prompt typed, a tool about to run, a permission asked, the turn ended.",
+        "inputSchema": {"type": "object", "properties": {
+            "event": {"type": "string", "description": "the harness's hook event name, for example PreToolUse"},
+            "tool_name": {"type": "string"}, "description": {"type": "string"}, "command": {"type": "string"},
+            "file_path": {"type": "string"}, "pattern": {"type": "string"}, "prompt": {"type": "string"},
+            "last_assistant_message": {"type": "string"}, "error": {"type": "string"}}}}
+# Which connected session a voice task goes to, when several are on this computer's call server (harness.py's bind).
+# DeepSeek Harness says this as /interaction harness; with several sessions connected, pick() finds none on its own.
+PICK_TOOL = {"name": PICK, "description": "Choose which connected session voice tasks go to, when more than one is "
+             "connected to this computer's call server. With one it is chosen by itself. Call it to list them, then with "
+             "the id of the one the user names; with no id and no clear, list them.",
+             "inputSchema": {"type": "object", "properties": {
+                 "link_id": {"type": "string", "description": "the id of the session voice tasks go to, as listed"},
+                 "cwd": {"type": "string", "description": "or the folder it works in, when the user named the place"},
+                 "clear": {"type": "boolean", "description": "forget the choice: the only connected session is used again"}}}}
 KEEP_ON = json.dumps({"decision": "block", "reason": "Voice interaction is on. Call the listen tool to wait for what the "
                       "user says next; call stop instead if they asked to end it."})
+
+
+def tools() -> list[dict]:
+    """The tools this server offers the session."""
+    return [LISTEN, SAY, STOP, SETUP, PICK_TOOL, HOOK]
 
 
 # ---------------------------------------------------------------------- hooks -> the hub's events
@@ -101,7 +125,7 @@ def _doing(tool: str, given: dict) -> str:
     return f"using {tool}"
 
 
-OWN = re.compile(r"(^|__|\.|/)(listen|say|stop|setup|hook)$")       # this server's own tools: not work worth telling about
+OWN = re.compile(r"(^|__|\.|/)(listen|say|stop|setup|hook|" + PICK + r")$")       # this server's own tools: not work worth telling about
 
 
 def events(hook: dict) -> list[dict]:
@@ -219,8 +243,12 @@ class Service:
             env = {**os.environ, "JEV_HARNESS": "1", "JEV_HOME": os.getenv("JEV_HOME") or str(HOME), "JEV_LLM_DEFAULT": TALKER,
                    "JEV_LOCAL_AUDIO": os.getenv("JEV_LOCAL_AUDIO") or "1"}
             log = open(HOME / "server.log", "ab")        # noqa: SIM115 - the server's for as long as it runs
+            # Windows gives a console program its own window otherwise: no window, it talks. start_new_session is
+            # what makes stop() able to end its whole process group on the other systems; both, not either.
+            window = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
             self.server = subprocess.Popen([sys.executable, "-m", "jev_interaction.cli", "serve", "--port", str(port), "--quiet"],
-                                           env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+                                           env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True,
+                                           **window)
             url = f"ws://127.0.0.1:{port}/harness/ws"
             for _ in range(180):                  # a first start loads models: up to a minute and a half
                 health = _health(url)
@@ -280,6 +308,7 @@ class Connector:
         self.reader: asyncio.Task | None = None
         self.on = False                           # voice interaction is on in this session
         self.prompts: asyncio.Queue = asyncio.Queue()
+        self.listening = 0                        # listen calls waiting for words: while one is, they are handed to it
         self.turn: str | None = None              # the turn the session is in, until it ends: "voice" (a task that
                                                   # listen handed it) or "typed" (the user typed a prompt)
         self.said = asyncio.Event()               # the session has said something for the task it is on
@@ -330,6 +359,7 @@ class Connector:
             return f"the call server could not be reached: {type(exc).__name__}"
         await self.to_hub({"type": "hello", "harness": HARNESS, "session_id": self.session_id,
                            "cwd": self.cwd, "steer": "turn", "acks": True})
+        self.note("joined", url=url, cwd=self.cwd, session_id=self.session_id)
         self.reader = asyncio.get_running_loop().create_task(self._from_hub(self.hub))
         return ""
 
@@ -338,7 +368,7 @@ class Connector:
             async for raw in ws:
                 e = json.loads(raw)
                 if e.get("type") in ("prompt", "steer") and e.get("text"):
-                    self.prompts.put_nowait(e)    # "cancel", "answer": a running turn takes neither from outside
+                    self.prompts.put_nowait(e)   # "cancel", "answer": a running turn takes neither from outside
         except Exception:  # noqa: BLE001 - the call server went away: the next listen finds or starts one
             pass
         finally:
@@ -372,17 +402,20 @@ class Connector:
                         "user; when it has answered, call listen again. One after the other: listen waits.")
             self.turn = None
             await self.to_hub({"type": "turn_end", "text": ""})
+        self.listening += 1
         try:
             e = await asyncio.wait_for(self.prompts.get(), LISTEN_S)
         except asyncio.TimeoutError:
             return "Nobody has asked for anything. Call listen again to keep listening."
+        finally:
+            self.listening -= 1
         task, self.turn = str(e.get("task") or ""), "voice"
         self.task, self.reminded = task, False
         self.said.clear()
         await self.to_hub({"type": "turn_start", "text": e["text"], "ours": True})
         return (f"The user asks, out loud (task {task}):\n{e['text']}\n\nDo it as you would a typed request. When it is done, "
                 f'call say with task "{task}" and what to tell them, a sentence or two of plain spoken words. When say has '
-                "answered, call listen again: one after the other, since listen waits.")
+                "answered, call listen again to keep listening.")
 
     @staticmethod
     def setup(values: dict) -> str:
@@ -410,11 +443,56 @@ class Connector:
             await self.to_hub(event)
         return KEEP_ON if hook["hook_event_name"] == "Stop" and self.on else "{}"
 
+    async def harness(self, args: dict) -> str:
+        """Which connected session a voice task goes to (harness.py's bind): this computer's call server keeps it, the
+        same one DeepSeek Harness's /interaction harness writes to, so the choice is not ours to keep."""
+        origin, link_id = None, str(args.get("link_id") or "").strip()
+        import urllib.request
+        from urllib.error import HTTPError
+        if self.url:
+            origin = self.url.replace("ws://", "http://").split("/harness/")[0]
+        if origin is None:
+            try:
+                local = where().replace("ws://", "http://").split("/harness/")[0]
+                with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(local + "/api/health", timeout=2) as r:
+                    origin = local
+            except (OSError, ValueError):
+                return "Voice interaction is not on: call listen first, then choose the session."
+        health = await asyncio.to_thread(_health, origin.replace("http://", "ws://") + "/harness/ws")
+        if health is None:
+            return "The call server is not answering: call listen first, then choose the session."
+        links = health.get("harness") or []
+        if not links:
+            return "No sessions are connected yet: no other window of this harness is using voice interaction."
+        rows = [f'{k["id"]}  {k["harness"]}  {k["cwd"]}{"  (chosen)" if k.get("bound") else ""}' for k in links]
+        # Bound by id, or by the place the user named ("the window in D:\work\app"): the id is what the call server knows.
+        wanted = link_id
+        if args.get("cwd"):
+            named = str(args["cwd"]).lower()
+            wanted = next((k["id"] for k in links if str(k.get("cwd") or "").lower().startswith(named)), link_id)
+        if not wanted and not args.get("clear"):
+            return "\n".join(["Connected sessions:"] + rows + ["Choose one with the harness tool and its id, or clear the choice."])
+        body = json.dumps({"link_id": "" if args.get("clear") else wanted}).encode()
+        request = urllib.request.Request(origin + "/harness/bind", data=body, method="POST",
+                                         headers={"content-type": "application/json"})
+        try:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=3) as r:
+                bound = json.loads(r.read()).get("bound")
+        except HTTPError as exc:
+            return f"Not chosen: {exc.read().decode(errors='replace') or exc.reason}."
+        except (OSError, ValueError) as exc:
+            return f"Not chosen: {type(exc).__name__}."
+        if not bound:
+            return "Choice cleared: the only connected session is used again, or choose one if several are."
+        return f'Voice tasks now go to {bound["harness"]} ({bound["cwd"]}), id {bound["id"]}.'
+
     async def call(self, mid, name: str, args: dict) -> None:
         self.note("call", id=mid, name=name, args={k: str(v)[:160] for k, v in args.items()})
         try:
             if name == "hook":
                 text = await self.hook(args)
+            elif name == "harness":
+                text = await self.harness(args)
             elif name == "listen":
                 text = await self.listen()
             elif name == "say":
@@ -455,7 +533,7 @@ class Connector:
         elif method == "ping":
             self.write({"id": mid, "result": {}})
         elif method == "tools/list":
-            self.write({"id": mid, "result": {"tools": [LISTEN, SAY, STOP, SETUP]}})
+            self.write({"id": mid, "result": {"tools": tools()}})
         elif method == "tools/call":              # each in its own task: a hook must get through while listen waits
             self.calls[mid] = asyncio.get_running_loop().create_task(self.call(mid, str(params.get("name")), params.get("arguments") or {}))
         elif method == "notifications/cancelled":

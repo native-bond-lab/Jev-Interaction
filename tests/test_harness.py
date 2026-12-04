@@ -4,6 +4,7 @@ import io
 import json
 import os
 import pathlib
+import urllib.request
 
 import pytest
 
@@ -191,6 +192,8 @@ def test_claude_codes_hooks_as_the_hubs_events():
     for own in ("listen", "say", "stop"):                                # the plugin's own tools are not work to tell about
         assert CC.events({"hook_event_name": "PreToolUse", "tool_name": f"mcp__plugin_interaction_jev__{own}", "tool_input": {}}) == []
     assert CC.events({"hook_event_name": "PostToolUse", "tool_name": "Bash"}) == [{"type": "tool_done"}]
+    assert CC.events({"hook_event_name": "PermissionDenied", "tool_name": "Bash", "tool_input": {"command": "rm -rf build"}}) == [
+        {"type": "tool_done"}]                                       # refused: nothing is running any more
     ask = CC.events({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": "rm -rf build"}})
     assert ask == [{"type": "ask", "id": "permission", "text": "Claude Code asks to use Bash (running: rm -rf build)"}]
     assert CC.events({"hook_event_name": "Stop", "last_assistant_message": "Done."}) == [{"type": "turn_end", "text": "Done."}]
@@ -211,6 +214,21 @@ class FakeHubSocket:
     async def close(self): ...
 
 
+class Feed:
+    """What the hub sends, as the connector reads it: one async pass, then it is over."""
+
+    def __init__(self, *events):
+        self.events = list(events)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self.events:
+            raise StopAsyncIteration
+        return json.dumps(self.events.pop(0))
+
+
 def connector():
     """Claude Code's connector with what it writes kept, joined to a hub that keeps what it is sent."""
     out, hub = io.StringIO(), FakeHubSocket()
@@ -226,7 +244,8 @@ def connector():
 
 async def call(c, mid, name, **args):
     await c.on_mcp({"jsonrpc": "2.0", "id": mid, "method": "tools/call", "params": {"name": name, "arguments": args}})
-    await settle()
+    for _ in range(40):                                  # a tool that asks the call server: let the round trip finish
+        await asyncio.sleep(0.01)
 
 
 def answer(written, mid) -> str:
@@ -240,9 +259,79 @@ async def test_the_connector_is_an_mcp_server_with_three_tools_and_one_the_model
     assert init["capabilities"] == {"tools": {}} and init["protocolVersion"] == "2025-06-18" and "listen" in init["instructions"]
     await c.on_mcp({"jsonrpc": "2.0", "method": "notifications/initialized"})
     await c.on_mcp({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    assert [t["name"] for t in written()[-1]["result"]["tools"]] == ["listen", "say", "stop", "setup"]   # `hook` is for hooks only
+    # `hook` is listed too, and says who it is for: the harness's hooks call it, never the model
+    assert [t["name"] for t in written()[-1]["result"]["tools"]] == ["listen", "say", "stop", "setup", "harness", "hook"]
+    hook = next(t for t in written()[-1]["result"]["tools"] if t["name"] == "hook")
+    assert "never by the model" in hook["description"]
     await c.on_mcp({"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
     assert written()[-1]["error"]["code"] == -32601
+
+
+async def test_the_tool_that_says_which_session_gets_a_voice_task(monkeypatch):
+    """DeepSeek Harness says /interaction harness: the same bind, said as a tool here, for Codex and Claude Code."""
+    c, hub, written = connector()
+    sessions = {"harness": [{"id": "a1", "harness": "Codex", "cwd": "/work/app", "busy": False, "bound": False},
+                            {"id": "b2", "harness": "Claude Code", "cwd": "/work/lib", "busy": False, "bound": True}]}
+    monkeypatch.setattr(CC, "_health", lambda url: sessions)
+    monkeypatch.setattr(CC, "where", lambda: "ws://127.0.0.1:8765/harness/ws")
+
+    class Answer:
+        status = 200
+
+        def __init__(self, body): self.body = body
+
+        def read(self): return json.dumps(self.body).encode()
+
+        def __enter__(self): return self
+
+        def __exit__(self, *exc): return False
+
+    posted = []
+
+    def open_(request, **kw):
+        """The health ask opens with a URL string; the bind is a POST Request: only that one is remembered."""
+        if isinstance(request, str):
+            return Answer({"ready": True})
+        posted.append((request.full_url, json.loads(request.data or b"{}")))
+        link = posted[-1][1].get("link_id")
+        return Answer({"ok": True, "bound": None if not link else {"id": link, "harness": "Codex", "cwd": "/work/app"}})
+
+    monkeypatch.setattr(urllib.request, "build_opener",
+                        lambda *a: type("O", (), {"open": lambda self, request, **kw: open_(request)})())
+
+    await call(c, 1, "harness")
+    listed = answer(written, 1)
+    assert "a1  Codex  /work/app" in listed and "b2  Claude Code  /work/lib  (chosen)" in listed and not posted
+    await call(c, 2, "harness", link_id="a1")
+    assert posted[-1] == ("http://127.0.0.1:8765/harness/bind", {"link_id": "a1"})
+    assert answer(written, 2) == "Voice tasks now go to Codex (/work/app), id a1."
+    await call(c, 3, "harness", clear=True)
+    assert posted[-1] == ("http://127.0.0.1:8765/harness/bind", {"link_id": ""})
+    assert answer(written, 3).startswith("Choice cleared")
+
+
+async def test_the_tool_that_says_which_session_gets_a_voice_task_when_no_call_server_is_up(monkeypatch):
+    class Answer:
+        status = 200
+
+        def read(self): return b'{"ready": true}'
+
+        def __enter__(self): return self
+
+        def __exit__(self, *exc): return False
+
+    c, hub, written = connector()
+    monkeypatch.setattr(CC, "where", lambda: "ws://127.0.0.1:8765/harness/ws")
+    monkeypatch.setattr(CC, "_health", lambda url: None)
+    monkeypatch.setattr("urllib.request.build_opener",
+                        lambda *a: type("O", (), {"open": lambda self, *x, **k: (_ for _ in ()).throw(OSError())})())
+    await call(c, 1, "harness")
+    assert answer(written, 1) == "Voice interaction is not on: call listen first, then choose the session."
+    monkeypatch.setattr(CC, "_health", lambda url: {"harness": []})
+    monkeypatch.setattr("urllib.request.build_opener",
+                        lambda *a: type("O", (), {"open": lambda self, *x, **k: Answer()})())
+    await call(c, 2, "harness")
+    assert "No sessions are connected yet" in answer(written, 2)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows process trees use taskkill")
@@ -279,6 +368,36 @@ def test_stopping_the_codex_connector_kills_and_reaps_its_windows_server_process
     assert killed == [(["taskkill", "/PID", "1234", "/T", "/F"], {
         "check": False, "stdout": CC.subprocess.DEVNULL, "stderr": CC.subprocess.DEVNULL, "timeout": 5})]
     assert process.wait_timeout == 5 and service.server is None
+
+
+async def test_the_call_server_it_starts_has_no_console_window_on_windows_and_its_own_group_elsewhere(monkeypatch, tmp_path):
+    """Windows gives a console program its own window otherwise. start_new_session is what lets stop() end the whole
+    process group on the other systems, so it stays: both, not either."""
+    import threading
+    started = {}
+
+    class Started:
+        pid = 4321
+
+        def poll(self):
+            return None
+
+    def popen(args, **options):
+        started["args"], started["options"] = args, options
+        return Started()
+
+    monkeypatch.setattr(CC.subprocess, "Popen", popen)
+    monkeypatch.setattr(CC, "HOME", tmp_path)                          # its log is this test's own file
+    monkeypatch.setattr(CC, "where", lambda: "ws://127.0.0.1:1/harness/ws")
+    monkeypatch.setattr(CC, "_health", lambda url: {"harness": True} if started else None)
+    monkeypatch.setattr(CC, "_free_port", lambda: 4321)
+    monkeypatch.setattr(threading, "Event", lambda: type("E", (), {"wait": lambda self, s: None})())
+    CC.Service().start()
+    assert started["options"]["start_new_session"] is True
+    if os.name == "nt":
+        assert started["options"]["creationflags"] == CC.subprocess.CREATE_NO_WINDOW
+    else:
+        assert "creationflags" not in started["options"]
 
 
 async def test_the_session_listens_does_the_work_says_the_outcome_and_listens_again():
@@ -361,6 +480,23 @@ async def test_a_turn_ending_while_voice_interaction_is_on_is_sent_back_to_liste
     assert answer(written, 6) == "Voice interaction is off." and not c.on and c.hub is None
     await call(c, 7, "hook", event="Stop", last_assistant_message="Bye.")
     assert answer(written, 7) == "{}"                                    # off: a turn ends as it always did
+
+
+async def test_a_call_server_that_goes_away_leaves_the_session_on_and_it_is_joined_again_when_asked():
+    c, hub, written = connector()
+    await call(c, 1, "listen")
+    await call(c, 2, "hook", event="UserPromptSubmit", prompt="tidy up")     # the user types while the voice is on
+    assert c.turn == "typed" and c.on
+    await c._from_hub(hub)                                               # the socket has gone: not a stop by the user,
+    assert c.hub is None                                                  # so the session is still on, its turn open
+    assert c.on and c.turn == "typed"
+    await call(c, 3, "listen")                                            # a later listen joins it again
+    assert c.hub is hub and c.on
+    assert c.turn == "typed"                                              # ... and the turn is still the one that was typed
+    await c.leave()                                                       # what stop does: the user ended it
+    assert not c.on and c.turn is None
+    await call(c, 4, "hook", event="Stop", last_assistant_message="Bye.")
+    assert answer(written, 4) == "{}"                                     # off: a turn ends as it always did
 
 
 async def test_interrupting_the_listen_call_puts_the_user_back_at_the_keyboard():
@@ -781,6 +917,8 @@ async def test_the_voice_says_once_and_the_server_ends_when_the_harness_never_co
     await real_sleep(0)
     assert [e["type"] for e in sent] == ["line"] and "断开" in sent[0]["text"] and sent[0]["gen"] == 4
     assert call.cancelled() and killed and not server.LOCAL
+
+
 
 
 async def test_a_harness_that_rejoins_within_the_grace_keeps_the_call(monkeypatch):
