@@ -55,6 +55,8 @@ and replay against real calls.
 
 ## Quickstart
 
+For the local browser workflow that runs Codex CLI tasks, see the [Codex voice workbench guide](docs/codex-voice.md).
+
 From PyPI, in any folder; the page walks you through each provider and key:
 
 ```bash

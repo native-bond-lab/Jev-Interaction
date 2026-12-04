@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Jev · Codex 语音工作台</title>
+  <link rel="stylesheet" href="/codex-voice.css">
+  <script src="/codex-voice.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="masthead">
+      <p class="brand">JEV INTERACTION</p>
+      <h1>Codex 语音工作台</h1>
+      <p id="workspace" class="workspace">工作目录由服务端配置，通话连接后显示。</p>
+    </header>
+    <div class="columns">
+      <section class="panel call" aria-labelledby="call-title">
+        <header><h2 id="call-title">语音通话</h2><span id="status" role="status">未连接</span></header>
+        <label for="profile">通话角色</label>
+        <select id="profile" disabled></select>
+        <div class="controls">
+          <button id="start" disabled>启动 Jev</button>
+          <button id="pause" aria-pressed="false" disabled>暂停 Jev</button>
+          <button id="mic" aria-pressed="false" disabled>关闭麦克风</button>
+          <button id="end" disabled>结束通话</button>
+          <button id="resume" hidden>恢复播放</button>
+        </div>
+        <p id="notice" role="status" hidden></p>
+        <ol id="conversation" aria-label="语音对话" role="log" aria-live="polite"></ol>
+      </section>
+      <section class="panel" aria-labelledby="tasks-title">
+        <header><h2 id="tasks-title">任务详情</h2><span id="count">0 个任务</span></header>
+        <p id="empty">通话后，可以请 Codex 查看这个项目的文件。</p>
+        <ol id="tasks" aria-label="Codex 任务列表"></ol>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

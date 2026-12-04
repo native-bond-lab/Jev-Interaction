@@ -41,6 +41,8 @@
 
 ## 快速开始
 
+如果想在本机浏览器里用语音派发 Codex CLI 任务，见 [Codex 语音工作台](docs/codex-voice.md)。
+
 从 PyPI 装，在任意目录；页面会一步一步带你选服务商、填密钥：
 
 ```bash

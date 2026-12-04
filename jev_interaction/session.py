@@ -184,6 +184,7 @@ class Session:
         self.hanging_up = False
         self.tasks: list[T.Task] = []            # every background task of the call, in the order they were started
         self._work: dict[int, tuple[asyncio.Task, T.Tell]] = {}   # the ones still going: what runs them, their line back
+        self.voice_paused = False
         self.asleep = False                      # a task is unfinished and the line has gone quiet: see `sleep`
         self.preroll = bytearray()               # asleep: the last of the audio, heard on waking
         self.wake_ms = 0                         # asleep: voice in a row so far
@@ -260,6 +261,8 @@ class Session:
         return self.vad.is_voice(pcm), self.cfg.frame_ms
 
     async def on_audio(self, pcm: bytes):
+        if self.voice_paused:
+            return
         if self.asleep:
             await self._doze(pcm)
             return
@@ -412,6 +415,8 @@ class Session:
                 await asyncio.sleep(0.1)
 
     async def on_segment(self, seg: Segment):
+        if self.voice_paused:
+            return
         text = seg.text.strip()
         if not text:
             return
@@ -815,6 +820,8 @@ class Session:
                            user_silent_s=round(now - self.user_last, 1),
                            speaking=self.speaking, generating=self.generating)   # so a stuck call is visible in the log
             self.beat = {"frames": 0, "voiced": 0, "words": 0, "asr_frames_sent": 0, "asr_restarts": 0, "at": now}
+        if self.voice_paused:
+            return
         if await self._tasks_tick(now):           # a task's news is being told, or the session is asleep
             return
         for d in list(self.decisions.values()):
@@ -1030,6 +1037,22 @@ class Session:
             self.busy.discard("task_report")
 
     # ------------------------------------------------------------------ sleep
+    async def set_voice_paused(self, paused: bool) -> None:
+        """Pause input and conversation without cancelling accepted background work."""
+        if paused == self.voice_paused:
+            return
+        self.voice_paused = paused
+        if paused:
+            self.utt, self.user_pending = None, False
+            self.preroll.clear()
+            if self.speaking or self.generating:
+                await self._stop_line()
+        else:
+            now = time.monotonic()
+            self.user_last = self.idle_since = self.rest_since = now
+            self._reset_quiet()
+            await self.wake("client")
+
     async def sleep(self, why: str = "task") -> bool:
         """Nothing to do but wait: no question goes to Jev and no audio to the recognizer until the user's voice
         (Config.wake_voice_ms of it), a task's news, or the client wakes the session. Not while anyone has the floor."""
@@ -1041,7 +1064,7 @@ class Session:
         return True
 
     async def wake(self, why: str) -> bool:
-        if not self.asleep:
+        if self.voice_paused or not self.asleep:
             return False
         self.asleep, self.woke = False, why
         if why != "task":                         # the quiet starts over from here; a task's news is told at once
@@ -1117,6 +1140,8 @@ class Session:
     UNPROMPTED = ("lead", "check", "hangup")      # lines the agent says into a quiet on its own
 
     async def respond(self, kind: str, quiet_s: float = 0.0, who: str = ""):
+        if self.voice_paused:
+            return
         self.gen += 1
         gen = self.gen
         self.generating = True
@@ -1228,6 +1253,8 @@ class Session:
         await self.send(type="line", gen=gen, id=line_id, text=text, audio=f"/tts/{line_id}")
 
     async def listen_in(self, why: str = "fits"):
+        if self.voice_paused:
+            return
         """What the agent lets slip in while the user talks on. Jev chose the moment (`why`: "due", the user is waiting
         for it, or "fits", it could as well be left out) and the event line says which; the words are the responder's,
         from the same record as every line, and may be none. Voiced beside the line queue and kept in the turn's record
