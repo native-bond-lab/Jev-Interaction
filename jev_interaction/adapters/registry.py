@@ -23,7 +23,8 @@ from typing import Any
 KINDS = {"judge": ("Judge", "法官 (Jev)"), "llm": ("Language model", "大模型"),
          "asr": ("Speech recognition", "语音识别"), "tts": ("Speech synthesis", "语音合成")}
 SELECTOR = {"asr": "ASR_PROVIDER", "tts": "TTS_PROVIDER",     # nodes with a choice of provider, and the setting that picks it
-            "llm": "LLM_PROVIDER"}                            # (the language model has a default: any OpenAI-compatible endpoint)
+            "llm": "LLM_PROVIDER", "judge": "JUDGE_PROVIDER"}  # (the language model has a default: any OpenAI-compatible
+                                                               # endpoint; the judge defaults to jev, the decision model)
 # Nodes with a single built-in provider use it; speech is the user's choice, never picked for them.
 DEFAULT: dict[str, str | None] = {"judge": "jev", "llm": "openai-compatible", "asr": None, "tts": None}
 # Optional local models beside the four nodes: on when their package is installed, never a setup step. The setting
@@ -301,6 +302,11 @@ def _jev(**options):
     return JevClient(**options)
 
 
+def _openai_judge(**options):
+    from .openai_judge import OpenAICompatJudge
+    return OpenAICompatJudge(**options)
+
+
 def _local_llm() -> bool:
     return any(h in os.getenv("LLM_BASE_URL", "") for h in ("localhost", "127.0.0.1", "0.0.0.0"))
 
@@ -339,6 +345,14 @@ register("judge", "jev", _jev, [
     Setting("JEV_TURN_QUESTION", "End-of-turn wording: engine | last_words", "「说完没」的问法：engine | last_words", default="engine"),
     Setting("JEV_PROVIDER", "Question wording for: jev | bailian", "问法按哪家法官：jev | bailian", default="jev")],
     label="Jev", docs="console.typesafe.ai")
+register("judge", "openai-compatible", _openai_judge, [
+    Setting("JUDGE_BASE_URL", "Endpoint (OpenAI-compatible)", "接口地址（兼容 OpenAI）", required=True),
+    Setting("JUDGE_API_KEY", "API key", "密钥", secret=True),
+    Setting("JUDGE_MODEL", "Model", "模型", required=True),
+    Setting("JUDGE_EXTRA_BODY", "Extra request body (JSON)", "额外请求体（JSON）", hint='{"enable_thinking": false}'),
+    Setting("JEV_TURN_QUESTION", "End-of-turn wording: engine | last_words", "「说完没」的问法：engine | last_words", default="engine"),
+    Setting("JEV_PROVIDER", "Question wording for: jev | bailian", "问法按哪家法官：jev | bailian", default="jev")],
+    label="OpenAI-compatible chat model")
 register("llm", "openai-compatible", _openai_compat, [
     Setting("LLM_BASE_URL", "Endpoint (OpenAI-compatible)", "接口地址（兼容 OpenAI）", required=True),
     Setting("LLM_API_KEY", "API key", "密钥", secret=True, required=lambda: not _local_llm()),

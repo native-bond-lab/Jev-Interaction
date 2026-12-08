@@ -53,6 +53,10 @@ model remains independent of the Codex task model.
    `dsh plugin --profile tui add <path>/connectors/deepseek-harness` (`--profile web` for `dsh web`).
 3. In a session: `/interaction`. `/interaction stop` ends it.
 
+After updating the repository, update the plugin in the same DSH profile and restart that profile. DSH keeps a profile
+copy of local plugins; an older cached `index.js` will keep sending tool activity but cannot send assistant-message
+`update` events. The active copy should contain the `assistant/message` mapping to `type: 'update'`.
+
 The first time, `/interaction` says what is still to choose, and each is given with `/interaction set NAME=value`:
 the fast model that does the talking, as `provider/model` of the harness's own (`JEV_FAST_MODEL`), a provider for
 speech recognition and one for synthesis, and their keys. A command is not sent to the model and this one is not
@@ -65,14 +69,12 @@ prompt of the session, something added while it works reaches the turn at its ne
 
 ## The microphone and the speakers
 
-The call is on the computer's own (`jev_interaction/local.py`), whichever are its defaults. A page in a browser has
-echo cancellation and this has not: with speakers on, the microphone hears the companion's own voice. The engine raises
-its bar for a voice while a line plays, and drops words recognized while a line plays or within three seconds after it
-that are mostly the line's own (`Config.echo_tail_s`, `echo_same`). On a MacBook's own speakers and microphone that
-was enough: its lines coming back were dropped, a spoken request was heard and talking over a line stopped it. What
-still gets through is a stretch the recognizer closes with its words and yours in one piece. `JEV_LOCAL_ECHO=mute` in
-the `.env` closes the microphone while a line plays instead (then you cannot talk over it), and `JEV_LOCAL_MIC` /
-`JEV_LOCAL_SPEAKER` name other devices than the defaults. With headphones there is nothing to cancel.
+The call is on the computer's own (`jev_interaction/local.py`), whichever are its defaults. The browser client asks
+the browser for echo cancellation. The local client feeds the audio actually sent to the speakers to WebRTC AEC3 as
+its playback reference, then sends the cleaned microphone audio to ASR; the microphone stays open so the user can still
+interrupt. A transcript that closely matches a recent agent line is also filtered during the echo tail
+(`Config.echo_tail_s`, `echo_same`). The local call needs the `local` extra, which includes the AEC runtime.
+`JEV_LOCAL_MIC` and `JEV_LOCAL_SPEAKER` name devices other than the defaults. Headphones avoid acoustic echo.
 
 ## How it works
 
@@ -153,9 +155,10 @@ For whoever picks this up. Each of these was seen on a real run or is a known ga
 | | |
 |---|---|
 | it is slow to answer | per reply: the talking model's first line (about 2.2 s here, through a proxy) plus the synthesizer's first bytes (about 1.9 s). The first reply of a call adds the command line starting, about 8 s: `claude -p` could be started when the call server starts rather than at the first line. A provider near the user is the rest |
-| echo, with speakers | handled by dropping words that are mostly its own (`Config.echo_tail_s`); a stretch the recognizer closes with its words and the user's in one piece still gets through. Real echo cancellation (the OS's voice processing, or a WebRTC one fed what is played) is not there |
+| echo, with speakers | browser calls use the browser's echo cancellation; local calls use WebRTC AEC3 with the actual playback reference, followed by the transcript echo filter |
 | the talking model | it sometimes says it will try again without writing the `/task` line; once in a while it writes its planning out, which is then spoken (it is told that everything it writes is said, `adapters/claude_cli.py`); it wrote `/task` as a tool call a few times (taken as it comes, `tasks.action`) |
-| when the news is told | a clock (`Config.task_report_after_s`), not a question to Jev. The sleep and echo numbers are starting values too; none has been tuned on recorded calls |
+| progress updates | DeepSeek Harness assistant messages and tool activity are kept separately from task results; status answers use the latest report and observed steps, not the result as a completion guess |
+| when the news is told | after a quiet interval, Jev checks whether the result still fits the current conversation. Unclear decisions hold it; a new user turn can trigger another check. There is no age-based forced announcement |
 | permission prompts | told to the user, answered on their screen. Answering by voice (the `PermissionRequest` hook can decide) is not wired |
 | stopping a task | Codex CLI tasks are terminated on cancellation; Claude Code cannot be interrupted from outside and finishes its current turn |
 | other voices in the room | the local call has no voiceprint on; anyone's voice is heard and wakes it |

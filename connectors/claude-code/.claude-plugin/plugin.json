@@ -14,9 +14,9 @@
   ],
   "mcpServers": {
     "jev": {
-      "command": "sh",
+      "command": "node",
       "args": [
-        "${CLAUDE_PLUGIN_ROOT}/bin/connect.sh",
+        "${CLAUDE_PLUGIN_ROOT}/bin/connect.mjs",
         "--cwd",
         "${CLAUDE_PROJECT_DIR}"
       ],

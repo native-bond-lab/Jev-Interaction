@@ -384,12 +384,14 @@ class Session:
 
     async def on_client(self, msg: dict):
         if msg.get("type") == "playback":
+            playback_gen = msg.get("gen")
+            if playback_gen is not None and playback_gen != self.gen:
+                return                            # a late idle from a stopped reply cannot clear a new reply
             state = self.called_response
             if state is not None and state.get("gen") == self.gen:
                 if msg.get("state") == "playing" and state.get("started_at") is None:
                     state["started_at"] = time.monotonic()
             was_speaking = self.speaking
-            playback_gen = msg.get("gen")
             if (msg.get("state") == "playing" and playback_gen is None and self.response_state is not None
                     and self.response_state.get("gen") == self.gen):
                 playback_gen = self.response_state["gen"]
@@ -404,15 +406,16 @@ class Session:
             pending = self.pending_task_reports.get(playback_gen)
             if msg.get("state") == "playing" and pending is not None:
                 pending["played"] = True
+            completed = msg.get("complete") is not False
             if (msg.get("state") == "idle" and self.response_state is not None
                     and self.response_state.get("gen") == playback_gen and self.response_state.get("played")):
-                self.response_state["playback_idle"] = True
+                self.response_state["playback_idle"] = completed
             if was_speaking and msg.get("state") != "playing":
                 self.played_until = time.monotonic()  # the echo of the last line can still come back for a moment
             self.speaking = msg.get("state") == "playing"
             if msg.get("state") == "idle" and playback_gen is not None:
                 pending = self.pending_task_reports.pop(playback_gen, None)
-                if pending and pending["played"]:
+                if pending and completed and pending["played"]:
                     self._mark_task_news_reported(playback_gen, pending["snapshots"])
             if not self.speaking:
                 self.speaking_until = 0.0          # the client says the speakers are empty: nothing is owed
@@ -459,7 +462,7 @@ class Session:
             if task is None or not task.news or (task.status, task.result) != snapshot:
                 continue
             task.news = False
-            task.news_at, task.report_checked_turn, task.report_attempted_turn = None, -1, -1
+            task.news_at, task.report_checked_turn = None, -1
             self.rec.write("task", what="result reported aloud", id=task.id, gen=gen)
 
     async def _segments_loop(self):
@@ -942,14 +945,16 @@ class Session:
         """The tasks not finished yet: running, or waiting on the user."""
         return [t for t in self.tasks if t.open]
 
-    def tasks_line(self, news: bool = True) -> str:
+    def tasks_line(self, news: bool = True, task_ids: set[int] | None = None) -> str:
         """The tasks still going and the results not yet said aloud."""
-        return T.line(self.tasks, self.ledger.clock(), news=news)
+        tasks = self.tasks if task_ids is None else [task for task in self.tasks if task.id in task_ids]
+        return T.line(tasks, self.ledger.clock(), news=news)
 
     async def _task_event(self, task: T.Task, entry: bool = True) -> None:
         """Something happened to a task: on the record where it happened, in the log, and told to the client."""
         if entry:
-            self.ledger.event(T.entry(task, self.cfg.task_result_chars))
+            outcome = task.status in (T.DONE, T.EMPTY, T.FAILED)
+            self.ledger.event(T.entry(task, self.cfg.task_result_chars), task_id=task.id, task_outcome=outcome)
         self.rec.write("task", **task.public(), result=task.result)
         await self.send(type="task", **task.public())
 
@@ -980,7 +985,8 @@ class Session:
         finally:
             self._work.pop(task.id, None)
         task.status, task.result, task.ended, task.question, task.news = status, result, self.ledger.clock(), "", True
-        task.news_at, task.report_checked_turn, task.report_attempted_turn = time.monotonic(), -1, -1
+        task.news_at, task.report_checked_turn = time.monotonic(), -1
+        task.report_attempted_turn = -1
         await self._task_event(task)
         await self.wake("task")
 
@@ -1002,16 +1008,23 @@ class Session:
         task.progress, task.steps = progress, steps
         await self._task_event(task, entry=False)
 
-    async def _task_activity_done(self, task: T.Task) -> None:
-        steps = T.activity_done(task.steps)
+    async def _task_activity_done(self, task: T.Task, *, failed: bool = False) -> None:
+        steps = T.activity_done(task.steps, failed=failed)
         if task.steps == steps:
             return
         task.steps = steps
         await self._task_event(task, entry=False)
 
+    async def _task_update(self, task: T.Task, text: str) -> None:
+        summary = T.spoken_update(text)
+        if not task.open or not summary or summary == task.update:
+            return
+        task.update = summary
+        await self._task_event(task, entry=False)
+
     async def _task_asks(self, task: T.Task, question: str) -> None:
         task.status, task.question, task.news = T.WAITING, " ".join((question or "").split()), True
-        task.news_at, task.report_checked_turn, task.report_attempted_turn = time.monotonic(), -1, -1
+        task.news_at, task.report_checked_turn = time.monotonic(), -1
         await self._task_event(task)
         await self.wake("task")
 
@@ -1020,7 +1033,7 @@ class Session:
         if task.status != T.WAITING:
             return
         task.status, task.question, task.news = T.RUNNING, "", False
-        task.news_at, task.report_checked_turn, task.report_attempted_turn = None, -1, -1
+        task.news_at, task.report_checked_turn = None, -1
         if not self.closed:
             self._spawn(self._task_event(task, entry=False))
 
@@ -1066,7 +1079,8 @@ class Session:
         elif verb == "reported":
             task = next((t for t in self.tasks if t.id == int(head) and t.news and t.status != T.RUNNING), None)
             state = self.response_state
-            if task is not None and state is not None and state.get("gen") == self.gen:
+            if (task is not None and state is not None and state.get("gen") == self.gen
+                    and task.id in state.get("reportable", set())):
                 state.setdefault("reported", {})[task.id] = (task.status, task.result)
                 self.rec.write("task", what="result report queued for playback", id=task.id, gen=self.gen)
             else:
@@ -1076,10 +1090,10 @@ class Session:
 
     async def _tasks_tick(self, now: float) -> bool:
         """Before the quiet decision, decide whether task news belongs in this quiet or should wait for the next turn."""
+        if self.utt is not None or self.speaking or self.generating:
+            return False                          # task reporting must never suspend turn or floor checks
         if "task_report" in self.busy:
             return True
-        if self.utt is not None or self.speaking or self.generating:
-            return False                          # someone has the floor: the news rides with the next line, or waits
         # the silence is the longer of: since the last exchange, and since their own last words (a line of its own
         # into the quiet does not reset the second one — that is what keeps a monologue from going on forever)
         quiet_s, rest_s = now - self.idle_since, max(now - self.rest_since, self.user_idle_s(now))
@@ -1087,20 +1101,19 @@ class Session:
                    and now - getattr(self, "user_pending_at", 0.0) < 15.0)   # an answer is owed, but not forever
         news = [t for t in self.tasks if t.news]
         if news and not self.quiet_mode() and not waiting:
-            forced = self.woke == "task" or any(t.status == T.WAITING for t in news)
-            expired = any(t.news_at is not None and now - t.news_at >= task_report.HOLD_S
-                          and t.report_attempted_turn != self.user_turns for t in news)
-            due = (self.woke == "task" or quiet_s >= self.cfg.task_report_after_s) and any(
-                t.report_checked_turn != self.user_turns for t in news)
-            if forced or expired:
+            urgent = [t for t in news if t.status == T.WAITING and t.report_checked_turn != self.user_turns]
+            if urgent:
                 self.woke = ""
-                for task in news:
-                    task.report_checked_turn = task.report_attempted_turn = self.user_turns
-                self._spawn(self.respond("task_back"))
+                for task in urgent:
+                    task.report_checked_turn = self.user_turns
+                self._spawn(self.respond("task_back", task_ids={task.id for task in urgent}))
                 return True
-            if due:
-                self._spawn(self._task_report_check(news, self.gen))
-                return True
+            if self.woke == "task" or quiet_s >= self.cfg.task_report_after_s:
+                due = next((t for t in news if not t.open and t.report_attempted_turn != self.user_turns
+                            and t.report_checked_turn != self.user_turns), None)
+                if due is not None:
+                    self._spawn(self._task_report_check(due, self.gen))
+                    return True
         if self.asleep:
             return True
         if self.cfg.sleep_after_s is not None and rest_s >= self.cfg.sleep_after_s and (self.open_tasks() or self.cfg.sleep_when_idle):
@@ -1108,30 +1121,27 @@ class Session:
             return True
         return False
 
-    async def _task_report_check(self, news: list[T.Task], gen: int) -> None:
-        """Ask Jev once for the current context; uncertainty or judge failure favors telling, not losing, the result."""
+    async def _task_report_check(self, task: T.Task, gen: int) -> None:
+        """Give each result its own decision, and keep deferred results available on request."""
         if "task_report" in self.busy:
             return
         self.busy.add("task_report")
         try:
-            answers = await self._ask("task_report", task_report.QUESTION, task_report.state(self, news))
+            answers = await self._ask("task_report", task_report.QUESTION, task_report.state(self, [task]))
             if (self.closed or gen != self.gen or self.utt is not None or self.speaking or self.generating
-                    or self.asleep or self.quiet_mode() or any(not task.news for task in news)):
+                    or self.asleep or self.quiet_mode() or not task.news):
                 return
-            moved = task_report.moved_on(answers)
-            score = round(task_report.probabilities(answers).get("moved_on", 0.0), 3)
-            if moved:
-                checked = time.monotonic()
-                for task in news:
-                    task.report_checked_turn = self.user_turns
-                    self.rec.write("task_report", action="held", id=task.id, moved_on=score,
-                                   result_age_s=round(checked - (task.news_at or checked), 1))
+            checked = time.monotonic()
+            task.report_checked_turn = self.user_turns
+            score = round(task_report.probabilities(answers).get("still_waiting", 0.0), 3)
+            if not task_report.should_report(answers):
+                self.rec.write("task_report", action="held", id=task.id, still_waiting=score,
+                               result_age_s=round(checked - (task.news_at or checked), 1))
                 return
             self.woke = ""
-            for task in news:
-                task.report_checked_turn = task.report_attempted_turn = self.user_turns
-            self.rec.write("task_report", action="tell", task_ids=[task.id for task in news], moved_on=score)
-            await self.respond("task_back")
+            task.report_attempted_turn = self.user_turns
+            self.rec.write("task_report", action="tell", task_ids=[task.id], still_waiting=score)
+            await self.respond("task_back", task_ids={task.id})
         finally:
             self.busy.discard("task_report")
 
@@ -1178,14 +1188,15 @@ class Session:
             await self.on_audio(held[i:i + frame])
 
     # ------------------------------------------------------------------ speaking
-    def data_line(self, kind: str, quiet_s: float = 0.0, listen: str = "", who: str = "", news: bool = False) -> str:
+    def data_line(self, kind: str, quiet_s: float = 0.0, listen: str = "", who: str = "", news: bool = False,
+                  task_ids: set[int] | None = None) -> str:
         """The bracketed line the responder reads before it speaks (speaking.py has the wording for each kind)."""
         pace = self.pace + (f" (just changed from {self.transition[0]})" if self.transition else "")
         if kind != "listen":
             self.transition = None
         last = self.ledger.last_agent()
         event = speaking.event_text(kind, last=last.text if last else "", quiet_s=quiet_s, listen=listen, who=who)
-        return speaking.data_line(pace, event, self.speak_language, self.tasks_line(news=news))
+        return speaking.data_line(pace, event, self.speak_language, self.tasks_line(news=news, task_ids=task_ids))
 
     @property
     def rec(self) -> Recorder:
@@ -1228,7 +1239,7 @@ class Session:
 
     UNPROMPTED = ("lead", "check", "hangup")      # lines the agent says into a quiet on its own
 
-    async def respond(self, kind: str, quiet_s: float = 0.0, who: str = ""):
+    async def respond(self, kind: str, quiet_s: float = 0.0, who: str = "", task_ids: set[int] | None = None):
         self.gen += 1
         gen = self.gen
         self.generating = True
@@ -1236,7 +1247,8 @@ class Session:
         response_state = {"gen": gen, "played": False, "playback_idle": False, "reported": {}}
         self.response_task, self.response_state = response_task, response_state
         self.last_kind = kind
-        status_words = self.utt.heard if self.utt is not None else ""
+        event = speaking.EVENTS.get(kind, speaking.UNKNOWN)
+        status_words = self.utt.heard if self.utt is not None and event.answers_user and kind != "hushed" else ""
         status_tasks = T.status_targets(status_words, self.tasks)
         status_line = T.status_answer(status_words, status_tasks, self.speak_language)
         status_news = {task.id: (task.status, task.result) for task in status_tasks
@@ -1246,10 +1258,11 @@ class Session:
                                 if kind == "called" else None)
         if self.asleep:
             await self.wake("speak")              # it never talks in its sleep
-        news = [t for t in self.tasks if t.news]  # the tasks whose news this line is shown as not told yet
+        news = [t for t in self.tasks if t.news and (task_ids is None or t.id in task_ids)]
         waiting_news = {t.id: (t.status, t.result) for t in news if t.status == T.WAITING}
-        line = self.data_line(kind, quiet_s, who=who, news=True)
-        event = speaking.EVENTS.get(kind, speaking.UNKNOWN)
+        result_ids = {t.id for t in news if t.status != T.RUNNING} if kind == "task_back" else set()
+        response_state["reportable"] = result_ids | set(status_news)
+        line = self.data_line(kind, quiet_s, who=who, news=kind == "task_back", task_ids=task_ids)
         if self.utt is not None and event.answers_user:
             if self.utt.level is not None:
                 self.caller_levels = (self.caller_levels + [self.utt.level])[-20:]
@@ -1264,7 +1277,8 @@ class Session:
             self.judged = None
         else:
             self.ledger.user("", line, who=self.p.short).at = self.ledger.clock()   # no words of theirs: the line she was given
-        messages = [{"role": "system", "content": self.system}, *self.ledger.messages(self.p.short)]
+        messages = [{"role": "system", "content": self.system},
+                    *self.ledger.messages(self.p.short, task_results=result_ids)]
         turn = self.ledger.agent("", who=self.p.short)
         self.replies[gen] = turn
         self.rec.write("respond", gen=gen, kind=kind, data_line=line)
@@ -1284,6 +1298,8 @@ class Session:
                             break
                         if T.action(text):                # a line that starts or steers a task: done, kept, not said
                             act = T.written(text)
+                            if kind == "task_back" and not act.startswith("/reported "):
+                                continue                  # task output can describe work but cannot issue actions
                             if act not in turn.acts:      # (written twice in one reply, it is still one thing to do)
                                 turn.acts.append(act)
                                 await self._act(act)
@@ -1295,6 +1311,7 @@ class Session:
                         line_id = uuid.uuid4().hex
                         self.lines[line_id] = text
                         turn.text = (turn.text + "\n" + text).strip()
+                        response_state["playback_idle"] = False
                         # On its way to the client: counts as speaking until it reports idle — or until the line's own
                         # length says it must be over. Without the deadline one missed report left the call believing it
                         # was talking for minutes: no answers, no initiative, until a restart.
@@ -1384,7 +1401,8 @@ class Session:
         at, line = len(utt.segments), self.data_line("listen", listen=why)
         # the turn so far as it went: what was put in before is the agent's own turn, then the user's words since
         before, heard = self.ledger.open_messages()
-        messages = [{"role": "system", "content": self.system}, *self.ledger.messages(self.p.short), *before,
+        messages = [{"role": "system", "content": self.system},
+                    *self.ledger.messages(self.p.short, task_results=set()), *before,
                     {"role": "user", "content": (line + "\n" + heard).strip()}]
         text = ""
         async for said in self.llm.lines(messages, max_tokens=14):

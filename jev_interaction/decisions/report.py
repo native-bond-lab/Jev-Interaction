@@ -6,16 +6,16 @@ import time
 from ..judge import bailian as B
 from ..judge.client import probs as P
 
-HOLD_S = 30.0
-MOVED_ON_LINE = 0.7
+REPORT_LINE = 0.7
 
 QUESTION = B.both("task_report", {
     "type": "choice",
-    "instructions": ("Look at `user_latest_words`, `task_request`, `task_result` and `recent_call`. Does this result still "
-                     "answer what the user is focused on, or have they moved on to another subject?"),
+    "instructions": ("Look at `user_latest_words`, `user_quiet_seconds`, `task_request`, `task_result` and "
+                     "`recent_call`. Is this a good time to tell the user this result? "
+                     "A result getting old does not by itself make it relevant."),
     "criteria": {
         "still_waiting": "the result answers a request or question the user is still focused on",
-        "moved_on": "the user has clearly changed subject or is focused on something else now",
+        "moved_on": "the user has moved on, asked to wait or stop, or it is unclear that they want this result now",
     },
 })
 
@@ -28,7 +28,8 @@ def state(session, tasks: list) -> dict:
         "recent_call": recent,
         "user_latest_words": users[-1] if users else "",
         "task_request": "\n".join(f'{task.id}: {task.about}' for task in tasks),
-        "task_result": "\n".join(f'{task.id}: {task.result}' for task in tasks),
+        "task_result": "\n".join(f'{task.id}: {task.result[:session.cfg.task_result_chars]}' for task in tasks),
+        "user_quiet_seconds": round(session.user_idle_s(), 1),
         "seconds_since_result": round(max(0.0, time.monotonic() - min(
             (task.news_at or time.monotonic()) for task in tasks)), 1),
     }
@@ -39,7 +40,7 @@ def probabilities(answers: dict) -> dict[str, float]:
     return P(B.merge(answers), "task_report")
 
 
-def moved_on(answers: dict) -> bool:
-    """Hold only when both order-balanced answers strongly agree the user changed topics."""
+def should_report(answers: dict) -> bool:
+    """An unavailable or uncertain judge cannot authorize an unsolicited report."""
     p = probabilities(answers)
-    return p.get("moved_on", 0.0) >= MOVED_ON_LINE and p.get("moved_on", 0.0) > p.get("still_waiting", 0.0)
+    return p.get("still_waiting", 0.0) >= REPORT_LINE and p.get("still_waiting", 0.0) > p.get("moved_on", 0.0)

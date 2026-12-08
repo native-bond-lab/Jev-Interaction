@@ -133,13 +133,16 @@
     const used = new Set([current && current.el, listening, ...queue.map((l) => l.el)]);
     let el = voices.find((v) => !used.has(v));
     if (!el) { el = new Audio(); wire(el); }                   // more lines waiting than voices: a new one (a phone may refuse it)
-    el.onended = null; el.preload = 'auto'; el.src = m.audio;  // fetched while the line before it plays: one reply sounds like one
+    el.onended = el.onerror = null; el.preload = 'auto'; el.src = m.audio;
     return el;
   }
+  let incompleteGen = null;
   function playNext() {
-    if (current || !queue.length) { if (!current) { send({ type: 'playback', state: 'idle', gen: lineGen }); fadeCaption('capAgent', 4000); } return; }
+    if (current || !queue.length) { if (!current) { send({ type: 'playback', state: 'idle', gen: lineGen, complete: incompleteGen !== lineGen }); fadeCaption('capAgent', 4000); } return; }
     current = queue.shift();
     current.el.onended = () => { agentCaption(capSaid); playedOf(current.gen).push(current.text); current = null; playNext(); };
+    const line = current;
+    line.el.onerror = () => skipLine(line, line.el.error);
     startCurrent();
   }
   function startCurrent() {
@@ -172,6 +175,8 @@
   }
   function skipLine(line, e) {                                 // a line that cannot play must not jam the queue: its words
     if (current !== line) return;                              // are shown, the page says why it was not heard
+    if (!line.started && !line.whole) return;                  // play() handles the initial rejection and retry
+    incompleteGen = line.gen;
     report({ audio: (e && e.name) || 'error' });
     if (line.gen !== capGen) { capGen = line.gen; capSaid = ''; }
     capSaid = joinLines(capSaid, line.text); agentCaption(capSaid);
@@ -223,7 +228,7 @@
         break;
       }
       case 'persona': incoming = m; note({ tone: 'pace', kind: 'pace', label: `→ ${m.name}` }); break;
-      case 'finish_line': queue.forEach((l) => l.el.pause()); queue = []; break;
+      case 'finish_line': if (queue.length) incompleteGen = lineGen; queue.forEach((l) => l.el.pause()); queue = []; break;
       case 'decision': onDecision(m); break;
       case 'pace':
         pace = m.pace;

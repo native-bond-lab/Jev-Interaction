@@ -838,6 +838,21 @@ async def test_user_voice_after_reply_playback_does_not_use_the_preplay_cancel_p
     assert vad_states == [True]
 
 
+async def test_a_late_playback_start_from_an_old_reply_does_not_extend_the_called_reply_guard():
+    s, _, _ = make({})
+    s.gen = 2
+    s.called_response = {
+        "gen": 2,
+        "started_at": None,
+        "preplay_until": time.monotonic() + s.CALLED_PREPLAY_S,
+    }
+
+    await s.on_client({"type": "playback", "state": "playing", "gen": 1})
+
+    assert s.called_response["started_at"] is None
+    assert not s.speaking
+
+
 async def test_a_detector_that_measures_voice_is_asked_how_much_and_told_when_the_line_plays():
     s, events, _ = make({})
 

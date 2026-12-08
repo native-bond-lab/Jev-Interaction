@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from jev_interaction.connectors.codex import CodexConnector, MCP_NAME, _windows_sandbox_args
+from jev_interaction.connectors.codex import MCP_NAME, CodexConnector, _windows_sandbox_args
 
 
 def test_a_voice_task_has_workspace_write_access_without_enabling_the_jev_mcp_server():
@@ -50,6 +50,45 @@ def test_a_codex_progress_update_summarizes_shell_work_instead_of_sending_the_co
     assert _progress({"type": "command_execution",
                       "command": 'powershell.exe -Command "Get-Content C:\\project\\src\\search.py"'}) == (
         "reviewing the relevant files")
+
+
+@pytest.mark.asyncio
+async def test_a_codex_narrative_update_is_available_before_the_task_finishes(tmp_path):
+    fake_codex = tmp_path / "fake_codex.py"
+    fake_codex.write_text(
+        """import json
+events = [
+    {"type": "item.completed", "item": {
+        "type": "agent_message", "text": "Four checks passed; all succeeded, exporting the log."
+    }},
+    {"type": "item.started", "item": {"type": "command_execution", "command": "python export_log.py"}},
+    {"type": "item.completed", "item": {
+        "type": "command_execution", "command": "python export_log.py", "status": "completed"
+    }},
+    {"type": "item.completed", "item": {
+        "type": "agent_message", "text": "The log is exported."
+    }},
+    {"type": "turn.completed", "last_agent_message": "The log is exported."},
+]
+for event in events:
+    print(json.dumps(event), flush=True)
+"""
+    )
+    hub = Hub()
+    connector = CodexConnector(str(tmp_path), codex_bin=[sys.executable, str(fake_codex)])
+    connector.hub = hub
+    connector.on = True
+    connector.worker = asyncio.create_task(connector._work())
+    connector._enqueue("task-1", "Check the log.")
+    try:
+        await asyncio.wait_for(connector.queue.join(), timeout=2)
+    finally:
+        connector.worker.cancel()
+        await asyncio.gather(connector.worker, return_exceptions=True)
+
+    updates = [event["text"] for event in hub.events if event.get("type") == "update"]
+    assert updates == ["Four checks passed; all succeeded, exporting the log."]
+    assert hub.events[-1] == {"type": "turn_end", "text": "The log is exported."}
 
 
 class Hub:

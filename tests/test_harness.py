@@ -10,6 +10,7 @@ import time
 import pytest
 
 from jev_interaction import harness as H
+from jev_interaction import tasks as T
 from jev_interaction.adapters.base import Segment
 from jev_interaction.connectors import claude_code as CC
 from jev_interaction.tasks import prompt as task_prompt
@@ -85,6 +86,19 @@ async def test_a_task_asked_by_voice_is_pushed_and_comes_back_with_what_the_agen
     assert not link.jobs and not link.busy
 
 
+async def test_a_failed_harness_turn_marks_its_current_step_blocked():
+    hub, s, events, link, sent = await desk()
+    task = await s.start_task("agent", "verify the search change")
+    await settle()
+    await tell(hub, link, type="progress", text="running the relevant tests")
+
+    await tell(hub, link, type="turn_end", text="", error="the harness turn failed")
+    await settle(16)
+
+    assert task.status == T.FAILED
+    assert task.steps == [{"text": "running the relevant tests", "status": "blocked"}]
+
+
 async def test_a_fast_harness_reply_is_registered_before_its_first_progress_event():
     """A very fast Codex/Claude turn must remain visible even when events arrive during prompt delivery."""
     hub = H.Hub()
@@ -127,6 +141,22 @@ async def test_a_harness_plan_snapshot_reaches_the_voice_as_a_specific_checklist
     assert "[>] Run the regression tests" in s.tasks_line()
     assert "[ ] Check the result with the user" in s.tasks_line()
     assert events[-1]["steps"] == task.steps
+
+
+async def test_a_harness_narrative_update_reaches_the_voice_progress_state():
+    hub, s, events, link, sent = await desk()
+    task = await s.start_task("agent", "export and check the call log")
+    await settle()
+
+    await tell(hub, link, type="turn_start", ours=True)
+    await tell(hub, link, type="update", text="The judge passed four checks; all succeeded, exporting the log.")
+
+    assert task.update == "The judge passed four checks; all succeeded, exporting the log."
+    assert events[-1]["update"] == task.update
+    assert T.status_answer("Where are you up to?", s.tasks, "en") == (
+        "It is not finished yet. The task is to export and check the call log. "
+        "The coding agent's latest update: The judge passed four checks; all succeeded, exporting the log."
+    )
 
 
 async def test_without_words_to_be_heard_the_last_message_comes_back_and_a_turn_already_running_is_not_mistaken_for_it():
@@ -729,6 +759,53 @@ async def test_the_local_call_plays_lines_in_order_and_says_what_was_heard_when_
     next(out)
     call_.speaker.feed(b"\x01\x02" * 10)
     assert out.send(8) == b"\x01\x02" * 8 and out.send(8) == b"\x01\x02" * 2 + b"\x00" * 12     # silence when it runs dry
+
+
+async def test_a_silent_microphone_capture_reopens_with_the_same_device_and_records_the_recovery():
+    from jev_interaction.local import LocalCall
+
+    class Recorder:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event, **data):
+            self.events.append({"event": event, **data})
+
+    captures = []
+
+    class CaptureDevice:
+        def __init__(self, **options):
+            self.device_id = options["device_id"]
+            captures.append(self)
+
+        def start(self, microphone):
+            if len(captures) == 2:
+                microphone.send(b"\x00" * 3200)
+
+        def close(self):
+            pass
+
+    recorder = Recorder()
+    call_ = LocalCall(1, profile="pet", language="en", recorder=recorder)
+    call_.CAPTURE_IDLE_S = 0.03
+    call_.CAPTURE_CHECK_S = 0.005
+    call_.CAPTURE_RETRY_S = 0.005
+    frames = asyncio.Queue()
+    fake_audio = type("Audio", (), {
+        "CaptureDevice": CaptureDevice,
+        "SampleFormat": type("SampleFormat", (), {"SIGNED16": "signed16"}),
+    })
+    worker = asyncio.create_task(call_._capture(fake_audio, frames, "selected-input", asyncio.get_running_loop()))
+    try:
+        frame = await asyncio.wait_for(frames.get(), timeout=0.5)
+        assert frame == b"\x00" * 3200
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+    assert len(captures) >= 2 and all(capture.device_id == "selected-input" for capture in captures)
+    assert any(event.get("what") == "capture stalled; restarting" for event in recorder.events)
+    assert sum(event.get("what") == "capture started" for event in recorder.events) >= 2
 
 
 def test_the_first_tts_chunk_reaches_the_decoder_without_waiting_for_a_full_read():

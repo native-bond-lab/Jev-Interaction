@@ -243,7 +243,14 @@ class CodexConnector:
             await process.stdin.drain()
             process.stdin.close()
             loop, deadline = asyncio.get_running_loop(), asyncio.get_running_loop().time() + self.task_timeout_s
-            result, error, ended = "", "", False
+            result, error, ended, pending_update = "", "", False, ""
+
+            async def publish_update() -> None:
+                nonlocal pending_update
+                if pending_update:
+                    await self._send({"type": "update", "text": pending_update})
+                    pending_update = ""
+
             while True:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
@@ -262,12 +269,20 @@ class CodexConnector:
                 if kind == "thread.started" and event.get("thread_id"):
                     self.threads[task_id] = str(event["thread_id"])
                 elif kind == "item.started":
+                    await publish_update()
                     item = event.get("item") or {}
                     update = _progress(item)
                     if update:
                         await self._send({"type": "progress", "text": update})
                 elif kind == "item.completed":
                     item = event.get("item") or {}
+                    if item.get("type") == "agent_message":
+                        await publish_update()
+                        message = str(item.get("text") or "")
+                        if message.strip():
+                            result, pending_update = message, message[:2000]
+                    else:
+                        await publish_update()
                     if item.get("type") == "command_execution" and item.get("status") == "failed":
                         output = str(item.get("aggregated_output") or "")
                         if any(message in output for message in WINDOWS_RUNTIME_FAILURES):
@@ -278,8 +293,6 @@ class CodexConnector:
                     update = _progress(item, completed=True)
                     if update:
                         await self._send({"type": "step_done"})
-                    if item.get("type") == "agent_message":
-                        result = str(item.get("text") or result)
                 elif kind == "turn.failed":
                     detail = event.get("error")
                     error = str(detail.get("message") if isinstance(detail, dict) else detail or "Codex could not finish the task")
