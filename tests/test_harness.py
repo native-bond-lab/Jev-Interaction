@@ -300,7 +300,7 @@ def test_voice_codex_tasks_use_a_writable_sandbox_and_valid_disabled_plugin_conf
 
     from jev_interaction.connectors import codex
 
-    c = codex.CodexConnector("/work/app", codex_bin="codex")
+    c = codex.CodexConnector("/work/app", codex_bin=["codex"])
     c.threads["follow-up"] = "thread-1"
     for argv in (c._argv("new-task"), c._argv("follow-up")):
         assert 'sandbox_mode="workspace-write"' in argv
