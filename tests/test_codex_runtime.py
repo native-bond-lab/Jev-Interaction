@@ -8,7 +8,7 @@ from jev_interaction.connectors.codex import MCP_NAME, CodexConnector, _windows_
 
 
 def test_a_voice_task_has_workspace_write_access_without_enabling_the_jev_mcp_server():
-    connector = CodexConnector("/project", codex_bin="codex")
+    connector = CodexConnector("/project", codex_bin=["codex"])
     argv = connector._argv("task-1")
 
     assert 'sandbox_mode="workspace-write"' in argv
@@ -30,7 +30,7 @@ def test_a_windows_codex_voice_task_prefers_the_available_sandbox_runtime_withou
 
 
 def test_a_codex_follow_up_keeps_the_project_flag_before_the_resume_command():
-    connector = CodexConnector("/project", codex_bin="codex")
+    connector = CodexConnector("/project", codex_bin=["codex"])
     connector.threads["task-1"] = "thread-1"
 
     argv = connector._argv("task-1")

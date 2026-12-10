@@ -666,6 +666,9 @@ async def test_a_voice_wake_without_recognized_words_asks_for_a_repeat_instead_o
         await s.on_audio(b"\x00" * 6400)
 
     assert s.utt is None and not s.asleep and s.woke == "voice"
+    deadline = time.monotonic() + 1.0
+    while s.beat["asr_frames_sent"] < 9 and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
     assert s.beat["asr_frames_sent"] >= 9
 
     s.woke_at = time.monotonic() - s.ASR_WAKE_GRACE_S - 0.1

@@ -875,6 +875,12 @@ def test_a_tts_first_chunk_is_decoded_before_the_rest_of_the_response_arrives():
 
 
 async def test_a_tts_stream_that_stalls_after_its_first_chunk_retries_and_releases_the_next_reply(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    miniaudio = ModuleType("miniaudio")
+    miniaudio.StreamableSource = type("StreamableSource", (), {})
+    monkeypatch.setitem(sys.modules, "miniaudio", miniaudio)
     from jev_interaction.local import LocalCall
 
     class Recorder:
