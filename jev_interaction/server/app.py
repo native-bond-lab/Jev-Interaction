@@ -469,6 +469,7 @@ async def call(ws: WebSocket):
                           responder=registry.create("llm"), vad=best_vad(), config=cfg, cast=cast, embedder=EMBEDDER, sound=SOUND,
                           executors={HUB.kind: HUB.executor()} if HUB is not None else None,
                           recorder=Recorder(paths.runs_dir() / f"call-{time.strftime('%Y%m%d-%H%M%S')}.jsonl" if RECORD else None))
+        session.recognizer_factory = lambda: make_recognizer(language)
         if voice and EMBEDDER is not None:
             try:
                 pcm = base64.b64decode(voice)[:ENROLL_MAX_BYTES]

@@ -279,6 +279,11 @@ class Turn(Decision):
 
     async def answer(self, s, kind: str = "spoke"):
         """Answer what the user said, unless the voice was someone else's (Config.far_db, the voiceprint)."""
+        candidate = s.utt
+        if candidate is not None:
+            await s._wait_for_voice_identity(candidate)
+            if s.utt is not candidate:
+                return
         if s._someone_else():
             await s._not_for_me(s._someone_else())
         elif s.judged and s.judged.get("who"):

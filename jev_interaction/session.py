@@ -45,7 +45,7 @@ from .ledger import Ledger, Turn
 from .profile import Profile
 from .recorder import Recorder
 from .utterance import Utterance, frame_db, is_far
-from .voiceprint import Voiceprint
+from .voiceprint import MIN_ENROLL, Voiceprint
 
 SYSTEM_TEMPLATE = (__import__("pathlib").Path(__file__).parent / "prompts" / "system.md").read_text(encoding="utf-8")
 
@@ -161,6 +161,12 @@ class Session:
         self.backchannel_busy = False
         self.stopping = False                     # a hard stop is already on its way: one per burst, not one per frame
         self.judge, self.asr, self.llm, self.vad = judge, recognizer, responder, vad
+        self.recognizer_factory: Callable[[], Recognizer] | None = None
+        self._asr_segments_task: asyncio.Task | None = None
+        self._asr_send_lock = asyncio.Lock()
+        self._asr_generation = 0
+        self.asr_retry_fast = False
+        self.asr_retry_after = 0.0
         self.ledger = Ledger()                   # the call's one record, on one clock (ledger.py)
         self.rec = recorder or Recorder(None)
         if speech is None:                       # how to write for the voice in use: the synthesizer's speaking style
@@ -203,6 +209,13 @@ class Session:
         self.caller_levels: list[float] = []   # loudness of the utterances answered as the caller's (Config.far_db)
         self.embedder = embedder                # speaker embeddings for the caller's voiceprint; None: no voiceprint
         self.voiceprint = Voiceprint(self.cfg.voice_same, self.cfg.voice_other, self.cfg.far_db or 10.0, self.cfg.voice_verdict_ms)
+        self.other_speaker_active = False
+        self.other_speaker_quiet_ms = 0
+        self.other_speaker_probe = bytearray()
+        self.other_speaker_probe_ms = 0
+        self.other_speaker_probe_busy = False
+        self.other_speaker_last_segment: tuple[float, Segment] | None = None
+        self._barge_waiting: set[int] = set()
         self.sound = sound                       # "have they finished" from the voice (adapters/smart_turn.py); None: words alone
         self.audio_tail = bytearray()            # the last 8 s of the line from the user, pauses included, for the sound model
         self.heard_sound: tuple[int, int, float] | None = None   # (utterance id, ms of quiet it was scored at, p(finished))
@@ -221,11 +234,15 @@ class Session:
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self, greet: bool = True):
-        await self.asr.connect()
+        try:
+            await asyncio.wait_for(self.asr.connect(), self.ASR_CONNECT_TIMEOUT_S)
+        except Exception as exc:  # noqa: BLE001 - startup must not wait forever on an ASR provider
+            self.rec.write("asr", what=f"connect failed: {type(exc).__name__}: {str(exc)[:120]}")
+            raise
         self.asr_stream_at = self.asr_at = time.monotonic()
         self.rec.write("asr", what="connected")
         self.ledger.started = time.monotonic()   # the call's clock starts when the line is up
-        self._spawn(self._segments_loop())
+        self._asr_segments_task = self._spawn(self._segments_loop(self.asr))
         self._spawn(self._tick_loop())
         self._reset_quiet()
         if greet:
@@ -252,7 +269,12 @@ class Session:
                 done, _ = await asyncio.wait({self._asr_task}, timeout=1.0)
             if not done:
                 self.rec.write("asr", what="audio feeder did not stop within 4 s")
-        await self.asr.close()
+        try:
+            await asyncio.wait_for(self.asr.close(), self.ASR_CLOSE_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            self.rec.write("asr", what=f"close timed out after {self.ASR_CLOSE_TIMEOUT_S:.0f} s")
+        except Exception as exc:  # noqa: BLE001 - audio teardown must not strand the rest of call cleanup
+            self.rec.write("asr", what=f"close failed: {type(exc).__name__}: {str(exc)[:120]}")
         if self.embedder is not None:
             self.voiceprint.clear()               # the caller's voice is kept for this call only
             self.rec.write("voice_cleared")
@@ -306,6 +328,8 @@ class Session:
 
         This used to `await asr.send(pcm)` right here, inside the socket's read loop: a pushy recognizer socket stalled the
         loop, the client's sends stalled behind it, and the microphone went silent in bursts (heartbeats of 50, 3, 0)."""
+        if self.asr_restarting:
+            return
         if self._asr_in is None:
             self._asr_in = asyncio.Queue(maxsize=400)
             self._asr_task = asyncio.create_task(self._feed_asr())
@@ -322,20 +346,30 @@ class Session:
                 pcm = await asyncio.wait_for(self._asr_in.get(), self.ASR_KEEPALIVE_S)
             except asyncio.TimeoutError:
                 pcm = self._silence_frame()
-                self.rec.write("asr", what="keepalive silence frame")
+                if not self.asr_restarting:
+                    self.rec.write("asr", what="keepalive silence frame")
             if pcm is None:
                 return
+            if self.asr_restarting:
+                continue
+            generation = self._asr_generation
             try:
-                await asyncio.wait_for(self.asr.send(pcm), self.ASR_SEND_TIMEOUT_S)
+                async with self._asr_send_lock:
+                    if self.asr_restarting or generation != self._asr_generation:
+                        continue
+                    recognizer = self.asr
+                    await asyncio.wait_for(recognizer.send(pcm), self.ASR_SEND_TIMEOUT_S)
                 self.asr_send_failed = False
                 self.beat["asr_frames_sent"] = self.beat.get("asr_frames_sent", 0) + 1
             except Exception as exc:  # noqa: BLE001 - the recognizer is gone: the watchdog rebuilds it
                 # 45000081 is the vendor closing the session after 8 s without audio; every later frame is refused. Waiting
                 # the watchdog's full 12 s for that is twelve seconds of a deaf call, so the rebuild is asked for now.
                 self.asr_needs_restart = True
+                self.asr_restart_reason = f"send failed: {type(exc).__name__}: {str(exc)[:80]}"
+                self.asr_retry_fast = True
                 if not getattr(self, "asr_send_failed", False):
                     self.asr_send_failed = True
-                    self.rec.write("asr", what=f"send failed: {type(exc).__name__}: {str(exc)[:80]}")
+                    self.rec.write("asr", what=self.asr_restart_reason)
 
     def _silence_frame(self) -> bytes:
         size = self.cfg.sample_rate * 2 * self.cfg.frame_ms // 1000
@@ -347,9 +381,21 @@ class Session:
             self.audio_tail += pcm
             del self.audio_tail[:-self.SOUND_WINDOW]
         voiced, heard = self._voice(pcm)
-        audible_speaking = self.speaking and not self._response_waiting_for_playback()
         self.beat["frames"] += 1
         self.beat["voiced"] += 1 if voiced else 0
+        if self.utt is not None and (self.utt.who or {}).get("label") == "other":
+            self._hold_other_speaker()
+        if self.other_speaker_active:
+            self.silence_ms += step
+            if voiced:
+                self.other_speaker_quiet_ms = 0
+                self._probe_other_speaker(pcm, heard)
+            else:
+                self.other_speaker_quiet_ms += step
+            if self.other_speaker_quiet_ms >= self.cfg.sound_close_ms:
+                self._release_other_speaker("quiet")
+            return
+        audible_speaking = self.speaking and not self._response_waiting_for_playback()
         if voiced and not audible_speaking:       # queued audio is not audible yet; this is still the user's voice
             self.voice_at = time.monotonic()
         if voiced:
@@ -465,21 +511,28 @@ class Session:
             task.news_at, task.report_checked_turn = None, -1
             self.rec.write("task", what="result reported aloud", id=task.id, gen=gen)
 
-    async def _segments_loop(self):
-        while not self.closed:
-            try:
-                async for seg in self.asr.segments():
-                    await self.on_segment(seg)
-                if self.closed or getattr(self.asr, "finished", False):
+    async def _segments_loop(self, recognizer=None):
+        recognizer = recognizer or self.asr
+        try:
+            async for seg in recognizer.segments():
+                if self.closed or recognizer is not self.asr:
                     return
-                if not getattr(self.asr, "error", None):
-                    return
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - a replaced stream keeps the same consumer
+                await self.on_segment(seg)
+            if self.closed or recognizer is not self.asr or getattr(recognizer, "finished", False):
+                return
+            self.rec.write("asr", what="segment stream ended unexpectedly")
+            self.asr_restart_reason = "segment stream ended unexpectedly"
+            self.asr_retry_fast = True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - ASR contracts may surface failures through the iterator alone
+            if not self.closed and recognizer is self.asr:
                 self.rec.write("asr", what=f"segment stream failed: {type(exc).__name__}: {str(exc)[:120]}")
-            if not self.closed:
-                await asyncio.sleep(0.1)
+                self.asr_restart_reason = f"segment stream failed: {type(exc).__name__}"
+                self.asr_retry_fast = True
+        finally:
+            if not self.closed and recognizer is self.asr and not getattr(recognizer, "finished", False):
+                self.asr_needs_restart = True
 
     async def on_segment(self, seg: Segment):
         text = seg.text.strip()
@@ -489,6 +542,24 @@ class Session:
         self.voice_since_result = 0.0             # the recognizer is producing: it is not a dead stream
         if seg.final:
             self.voice_since_final = 0.0
+        self.asr_at = time.monotonic()
+        if seg.final:
+            self.asr_final_at = self.asr_at
+        if self.other_speaker_active or (self.utt is not None and
+                                         (self.utt.who or {}).get("label") == "other"):
+            self.other_speaker_last_segment = (time.monotonic(), seg)
+            self.rec.write("voice", what="ignored other speaker transcript", text=text[:120])
+            return
+        candidate = self.utt
+        if candidate is not None:
+            await self._wait_for_voice_identity(candidate)
+            if self.utt is not candidate:
+                return
+            if (candidate.who or {}).get("label") == "other":
+                self._hold_other_speaker()
+                self.other_speaker_last_segment = (time.monotonic(), seg)
+                self.rec.write("voice", what="ignored other speaker transcript", text=text[:120])
+                return
         if self._own_words(text, voiced_ms, final=seg.final):
             if seg.final:
                 self.rec.write("echo", text=text)   # the agent's own line, back through the microphone: nobody said it
@@ -550,7 +621,16 @@ class Session:
         if self._called_floor_protected():
             return
         if u is not None and self.speaking and not self.stopping and u.over_ms >= barge_stop_after_ms():
-            self.rec.write("barge_in", over_ms=u.over_ms, gen=self.gen)    # the judge could not say it in time, or at all
+            if self._someone_else():
+                return
+            if (self._voice_filter_available()
+                    and (u.who or {}).get("label") not in ("caller", "other")):
+                if u.id not in self._barge_waiting:
+                    self._barge_waiting.add(u.id)
+                    self._spawn(self._wait_then_barge(u, self.gen))
+                return
+            self.rec.write("barge_in", over_ms=u.over_ms, gen=self.gen,
+                           voice=(u.who or {}).get("label", "unknown"))
             self.stopping = True                  # one stop per burst: every voiced frame would otherwise spawn one
             self._spawn(self._stop_line())
             return
@@ -559,6 +639,147 @@ class Session:
             return
         u.over_ask_at = u.over_ms + self.cfg.overlap_ask_ms
         self._spawn(self.ask("floor", gen=self.gen, early=True, closed=len(u.segments)))
+
+    def _voice_filter_available(self) -> bool:
+        """Only gate speech after a ready embedder and a usable caller print are both present."""
+        return (self.embedder is not None and self.embedder.ready and len(self.voiceprint.entries) >= MIN_ENROLL
+                and self.voiceprint.mean is not None)
+
+    def _hold_other_speaker(self) -> None:
+        if self.silence_ms >= self.cfg.sound_close_ms:
+            if self.utt is not None and (self.utt.who or {}).get("label") == "other":
+                self.rec.write("voice", what="other speaker ended", utt=self.utt.id)
+                self.utt, self.judged = None, None
+            return
+        if not self.other_speaker_active:
+            self.other_speaker_probe.clear()
+            if self.utt is not None:
+                self.other_speaker_probe.extend(self.utt.audio[-self._voice_probe_window():])
+            self.other_speaker_probe_ms = 0
+        self.other_speaker_active = True
+        self.other_speaker_quiet_ms = max(self.other_speaker_quiet_ms, self.silence_ms)
+
+    def _voice_probe_window(self) -> int:
+        return self.cfg.sample_rate * 2 * self.cfg.voice_verdict_ms // 1000
+
+    def _probe_other_speaker(self, pcm: bytes, heard: int) -> None:
+        if not self._voice_filter_available():
+            if not self.other_speaker_probe_busy:
+                self.other_speaker_probe_busy = True
+                self._spawn(self._fallback_other_speaker())
+            return
+        self.other_speaker_probe.extend(pcm)
+        del self.other_speaker_probe[:-self._voice_probe_window()]
+        self.other_speaker_probe_ms += heard
+        self._schedule_other_speaker_probe()
+
+    def _schedule_other_speaker_probe(self) -> None:
+        if (not self.other_speaker_active or self.other_speaker_probe_ms < self.OTHER_VOICE_PROBE_MS
+                or self.other_speaker_probe_busy):
+            return
+        self.other_speaker_probe_ms = 0
+        self.other_speaker_probe_busy = True
+        pcm = bytes(self.other_speaker_probe)
+        self._spawn(self._judge_other_speaker(pcm, frame_db(pcm)))
+
+    async def _fallback_other_speaker(self) -> None:
+        try:
+            await self._resume_other_speaker("voiceprint unavailable", {"label": "unknown"})
+        finally:
+            self.other_speaker_probe_busy = False
+
+    async def _judge_other_speaker(self, pcm: bytes, level: float) -> None:
+        try:
+            try:
+                emb = await asyncio.to_thread(self.embedder.embed, pcm)
+                if not self.other_speaker_active:
+                    return
+                who = self.voiceprint.judge(emb, level, self.cfg.voice_verdict_ms)
+            except Exception as exc:  # noqa: BLE001 - a failed filter falls back to the caller-hearing path
+                self.rec.write("voice", what=f"other speaker monitor failed: {type(exc).__name__}: {str(exc)[:100]}")
+                await self._resume_other_speaker("voiceprint error", {"label": "unknown"})
+                return
+            self.rec.write("voice", what="other speaker monitor", label=who["label"], sim=who["sim"])
+            if who["label"] != "other":
+                await self._resume_other_speaker("caller or uncertain voice", who)
+        finally:
+            self.other_speaker_probe_busy = False
+            self._schedule_other_speaker_probe()
+
+    async def _resume_other_speaker(self, reason: str, identity: dict) -> None:
+        pending = self.other_speaker_last_segment
+        self.other_speaker_last_segment = None
+        self._release_other_speaker(reason, identity)
+        if pending and time.monotonic() - pending[0] <= self.cfg.voice_verdict_ms / 1000 + 0.5:
+            await self.on_segment(pending[1])
+
+    def _release_other_speaker(self, reason: str, identity: dict | None = None) -> None:
+        if not self.other_speaker_active:
+            return
+        probe = bytes(self.other_speaker_probe)
+        if self.utt is not None and (self.utt.who or {}).get("label") == "other":
+            self.rec.write("voice", what="other speaker ended", utt=self.utt.id, reason=reason)
+            self.utt, self.judged = None, None
+        self.other_speaker_active = False
+        self.other_speaker_quiet_ms = self.other_speaker_probe_ms = 0
+        self.other_speaker_probe.clear()
+        self.other_speaker_last_segment = None
+        self.silence_ms = 0
+        self.voice_since_result = self.voice_since_final = 0.0
+        if identity is not None and probe:
+            self.utt_seq += 1
+            over = self.speaking and not self._response_waiting_for_playback()
+            u = Utterance(self.utt_seq, time.monotonic(), over=over,
+                          speech_ms=self.cfg.voice_verdict_ms, over_ms=self.cfg.voice_verdict_ms if over else 0)
+            u.audio.extend(probe)
+            u.levels.append(frame_db(probe))
+            u.who = identity
+            u.ended = time.monotonic()
+            self.utt, self.judged = u, None
+            self.user_pending, self.user_pending_at = True, time.monotonic()
+            self._over()
+
+    async def _wait_for_voice_identity(self, u: Utterance, *, continue_until_verdict: bool = False) -> None:
+        """Let an uncertain speaker get one more voiceprint check; short pauses and a deadline keep this bounded."""
+        if not self._voice_filter_available() or self.utt is not u:
+            return
+        label = (u.who or {}).get("label")
+        if label in ("caller", "other"):
+            return
+        mark = self.cfg.voice_verdict_ms
+        if u.speech_ms < mark and not continue_until_verdict and label != "unknown":
+            return
+        remaining_s = max(0.0, (mark - u.speech_ms) / 1000)
+        deadline = time.monotonic() + min(1.8, remaining_s + 0.55)
+        unknown_at = time.monotonic() if label == "unknown" else None
+        if unknown_at is not None:
+            deadline = max(deadline, unknown_at + self.VOICE_UNKNOWN_RECHECK_S)
+        while self.utt is u:
+            label = (u.who or {}).get("label")
+            if label in ("caller", "other"):
+                return
+            now = time.monotonic()
+            if label == "unknown" and unknown_at is None:
+                unknown_at = now
+                deadline = max(deadline, unknown_at + self.VOICE_UNKNOWN_RECHECK_S)
+            if now >= deadline:
+                return
+            if u.speech_ms < mark and self.silence_ms >= 300:
+                return
+            await asyncio.sleep(0.02)
+
+    async def _wait_then_barge(self, u: Utterance, gen: int) -> None:
+        try:
+            await self._wait_for_voice_identity(u, continue_until_verdict=True)
+            if (self.utt is not u or self.gen != gen or not self.speaking or self.stopping
+                    or u.over_ms < barge_stop_after_ms() or self._someone_else()):
+                return
+            self.rec.write("barge_in", over_ms=u.over_ms, gen=self.gen,
+                           voice=(u.who or {}).get("label", "unknown"))
+            self.stopping = True
+            await self._stop_line()
+        finally:
+            self._barge_waiting.discard(u.id)
 
     CALLED_PREPLAY_S = 3.0
     CALLED_PLAYBACK_GUARD_S = 0.5
@@ -657,6 +878,8 @@ class Session:
     # ------------------------------------------------------------------ voiceprint
     VOICE_WINDOW = 4000 * 32                 # bytes of 16 kHz PCM16 kept per utterance: the last 4 s are embedded
     VOICE_EVERY_MS = 1000                    # judged again each time this much more voice has come
+    VOICE_UNKNOWN_RECHECK_S = 1.25           # allow one more embedding before an uncertain overlap may stop the line
+    OTHER_VOICE_PROBE_MS = 500               # notice the caller returning while another speaker is still audible
 
     def _hear_voice(self, pcm: bytes, heard: int) -> None:
         """Keep the utterance's voice and, once there is enough of it, ask the voiceprint who it is (off the loop)."""
@@ -764,6 +987,8 @@ class Session:
         text = self.utt.text if self.utt else ""
         self.rec.write("not_for_me", why=why, text=text, level=self.utt.level if self.utt else None)
         await self.send(type="decision", what="not_for_me", why=why, text=text)
+        if why in ("far", "voice"):
+            self._hold_other_speaker()
         self.utt, self.judged = None, None
 
     # ------------------------------------------------------------------ judgements
@@ -840,17 +1065,21 @@ class Session:
 
     ASR_KEEPALIVE_S = 2.0                   # send a quiet frame before Doubao closes a stream after an audio gap
     ASR_SEND_TIMEOUT_S = 2.0                 # a stuck send must not hold the independent audio feeder
+    ASR_CONNECT_TIMEOUT_S = 15.0             # provider setup must not leave a call pending forever
+    ASR_CLOSE_TIMEOUT_S = 3.0                # a stalled provider must not hold call teardown
+    ASR_READER_STOP_TIMEOUT_S = 1.0           # replacing a stream must release its old result consumer
+    ASR_RESTART_LOCK_TIMEOUT_S = 2.5          # wait at most one bounded send before replacing the stream
     ASR_DEAD_S = 12.0                        # no result for 12 s while the user was recently heard: no progress at all
     ASR_NO_FINAL_S = 60.0                    # no final for 60 s on this stream while meaningful voice kept arriving
     ASR_VOICE_MS = 2000.0                    # 2 s of voiced audio, not one VAD blip, is evidence of a stuck stream
-    ASR_COOLDOWN_S = 20.0                    # ordinary restarts are 20 s apart; a refused frame uses 2 s
+    ASR_COOLDOWN_S = 20.0                    # ordinary restarts are 20 s apart; a broken stream gets a 2 s retry
     ASR_WAKE_GRACE_S = 5.0                   # after voice wakes a sleeping call, let ASR finish before sleeping again
 
     def _asr_watch(self, now: float) -> None:
         """The streaming recognizer can stop returning results with the socket open and no error; the call then hears
         nothing at all. It restarts after 12 s without any result or 60 s without a final on this stream, only after
-        2 s of voiced audio and recent voice; ordinary restarts are separated by 20 s, while a refused frame uses a 2 s
-        cooldown."""
+        2 s of voiced audio and recent voice; ordinary restarts are separated by 20 s, while an explicit stream failure
+        gets a 2 s retry."""
         starved = now - self.asr_at >= self.ASR_DEAD_S
         no_final = now - max(getattr(self, "asr_final_at", 0.0), getattr(self, "asr_stream_at", 0.0)) >= self.ASR_NO_FINAL_S
         # Silence is not a stall: while nobody talks the recognizer rightly says nothing. Only a stream that stays
@@ -861,38 +1090,97 @@ class Session:
         # A frame the recognizer refused means its session is closed (the vendor ends it after 8 s without audio):
         # waiting the full dead time for that is a deaf call, so a refusal asks for the rebuild at once.
         refused = getattr(self, "asr_needs_restart", False)
-        if (self.closed or self.asr_restarting or not hasattr(self.asr, "restart")
+        fast_retry = getattr(self, "asr_retry_fast", refused)
+        can_restart = self.recognizer_factory is not None or callable(getattr(self.asr, "restart", None))
+        if (self.closed or self.asr_restarting or not can_restart
                 or not ((starved and speaking_well) or (no_final and speaking_without_final) or refused)
                 or (not refused and now - self.voice_at > 10.0)
-                or now - self.asr_restart_at < (2.0 if refused else self.ASR_COOLDOWN_S)):
+                or now < self.asr_retry_after
+                or now - self.asr_restart_at < (2.0 if fast_retry else self.ASR_COOLDOWN_S)):
             return
         self.asr_needs_restart = False
         self.asr_restarting = True
+        self._asr_generation += 1
         self.asr_restart_at = now
         self.beat["asr_restarts"] = self.beat.get("asr_restarts", 0) + 1
-        why = ("the recognizer refused the audio" if refused
-               else f"no finished sentence for {self.ASR_NO_FINAL_S:.0f} s" if no_final
-               else f"no result for {self.ASR_DEAD_S:.0f} s")
-        dropped = getattr(getattr(self.asr, "utterances", None), "dropped", 0)
-        self.rec.write("asr", what=f"{why} while a voice was heard (watermark drops: {dropped}): opening a fresh stream")
+        why = getattr(self, "asr_restart_reason", None)
+        if not why:
+            why = ("the recognizer refused the audio" if refused
+                   else f"no finished sentence for {self.ASR_NO_FINAL_S:.0f} s" if no_final
+                   else f"no result for {self.ASR_DEAD_S:.0f} s")
+        self.rec.write("asr", what=f"{why} while a voice was heard: opening a fresh stream")
 
         async def rebuild():
+            self.asr_restarting = True
+            acquired = False
             try:
-                await self.asr.restart()
-                # connect() swallows its own failure into .error, so "open" alone would be a lie
-                error = getattr(self.asr, "error", None)
-                if error is not None:
-                    self.rec.write("asr", what=f"the fresh stream did not connect: {error}")
+                await asyncio.wait_for(self._asr_send_lock.acquire(), self.ASR_RESTART_LOCK_TIMEOUT_S)
+                acquired = True
+                queued = 0
+                if self._asr_in is not None:
+                    while not self._asr_in.empty():
+                        try:
+                            self._asr_in.get_nowait()
+                            queued += 1
+                        except asyncio.QueueEmpty:
+                            break
+                if queued:
+                    self.rec.write("asr", what="discarded stale microphone frames before stream recovery", count=queued)
+
+                if self.recognizer_factory is not None:
+                    await self._replace_recognizer()
                 else:
-                    self.asr_stream_at = self.asr_at = time.monotonic()
-                    self.voice_since_result = self.voice_since_final = 0.0
-                    self.rec.write("asr", what="fresh stream open; waiting for its first result")
+                    await asyncio.wait_for(self.asr.restart(), self.ASR_CONNECT_TIMEOUT_S)
+                    error = getattr(self.asr, "error", None)
+                    if error is not None:
+                        raise RuntimeError(f"recognizer restart reported an error: {error}")
+                self.asr_stream_at = self.asr_at = time.monotonic()
+                self.voice_since_result = self.voice_since_final = 0.0
+                self.asr_needs_restart = False
+                self.asr_restart_reason = None
+                self.asr_send_failed = False
+                self.asr_retry_fast = False
+                self.asr_retry_after = 0.0
+                self.rec.write("asr", what="fresh stream open; waiting for its first result")
             except Exception as exc:  # noqa: BLE001 - the call goes on; the cooldown keeps it from spinning
                 self.rec.write("asr", what=f"the fresh stream failed: {type(exc).__name__}: {exc}")
+                self.asr_needs_restart = True
+                self.asr_restart_reason = "stream recovery failed"
+                self.asr_retry_fast = False
+                self.asr_retry_after = time.monotonic() + self.ASR_COOLDOWN_S
             finally:
+                if acquired:
+                    self._asr_send_lock.release()
                 self.asr_restarting = False
 
         self._spawn(rebuild())
+
+    async def _replace_recognizer(self) -> None:
+        old = self.asr
+        reader = self._asr_segments_task
+        if reader is not None and not reader.done():
+            reader.cancel()
+            done, _ = await asyncio.wait({reader}, timeout=self.ASR_READER_STOP_TIMEOUT_S)
+            if not done:
+                self.rec.write("asr", what="old result reader did not stop within its deadline")
+        try:
+            await asyncio.wait_for(old.close(), self.ASR_CLOSE_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            self.rec.write("asr", what=f"old stream close timed out after {self.ASR_CLOSE_TIMEOUT_S:.0f} s")
+        except Exception as exc:  # noqa: BLE001 - still try a clean instance from the configured provider
+            self.rec.write("asr", what=f"old stream close failed: {type(exc).__name__}: {str(exc)[:120]}")
+
+        replacement = self.recognizer_factory()
+        try:
+            await asyncio.wait_for(replacement.connect(), self.ASR_CONNECT_TIMEOUT_S)
+        except Exception:
+            try:
+                await asyncio.wait_for(replacement.close(), self.ASR_CLOSE_TIMEOUT_S)
+            except Exception as exc:  # noqa: BLE001 - preserve the setup error while recording failed cleanup
+                self.rec.write("asr", what=f"failed replacement cleanup: {type(exc).__name__}: {str(exc)[:120]}")
+            raise
+        self.asr = replacement
+        self._asr_segments_task = self._spawn(self._segments_loop(replacement))
 
     async def tick(self):
         now = time.monotonic()
