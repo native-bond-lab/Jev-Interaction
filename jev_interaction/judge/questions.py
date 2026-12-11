@@ -185,6 +185,27 @@ def elsewhere(name: str) -> str:
             f"another voice in the background; {name} carries on as if nothing was said to them")
 
 
+FLOOR_FACTS = ("reaction", "stop", "question", "backtalk")
+
+
+def floor_facts(name: str) -> dict:
+    """Both talk at once, as one fact: what the user's words over the line are (Config.floor_facts). Four answers that
+    do not overlap and leave nothing out; the engine takes the likeliest, and the pace turns it into the one thing done
+    (decisions/floor.py). The question it stands in for mixes facts and actions, each action with its own line: words
+    that reached none of them were left unanswered while the agent talked on ("喂喂喂" over a story: carry_on 0.78).
+    The state is sent as an object, with the words in `user_words_over_it` and the line in `agent_line`."""
+    return {"type": "choice", "instructions": (
+        f"Look only at `user_words_over_it`, what the user said while {name} was talking (`agent_line`). What is it?"),
+        "criteria": {
+            "reaction": "a listening sound or a reaction that needs no answer: mm, yes, right, ok, a laugh, a gasp, playing along",
+            "stop": (f"the user wants {name} to stop: asks {name} to stop or wait, a real no ({REAL_NO}), or asks for something "
+                     "else: a different kind of talk, another subject, to take the lead themselves"),
+            "question": (f"something of the user's own that wants an answer from {name}: a question, an answer to what {name} "
+                         "asked, news, a remark about what is being said, calling for their attention"),
+            "backtalk": ("talking back inside the play: teasing, a dare, cheeky back-talk, a protest that is part of it; not "
+                         "asking for anything different and not a real no")}}
+
+
 def floor(name: str, criteria: dict) -> dict:
     return {"type": "choice", "instructions": f"Both are talking at once. What is the user doing, and what does {name} do?",
             "criteria": criteria}

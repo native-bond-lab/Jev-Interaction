@@ -659,7 +659,7 @@ class Session:
         if self._called_floor_protected():
             return
         if (u is not None and self.speaking and not self.stopping and self._beside_owner()
-                and self.cfg.beside_stop_ms <= u.over_ms < barge_stop_after_ms()):
+                and 0 < self.cfg.beside_stop_ms <= u.over_ms < barge_stop_after_ms()):
             if not self._someone_else() and u.id not in self._owner_checked:
                 self._owner_checked.add(u.id)
                 self._spawn(self._stop_for_owner(u, self.gen))

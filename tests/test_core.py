@@ -1397,3 +1397,29 @@ def test_the_first_sentence_of_a_reply_goes_out_before_the_rest_is_written():
     assert first_sentence("真的？！那") == 4 and first_sentence("好。那") is None  # too short to stand alone
     assert first_sentence("/task agent fix it. now") is None                     # an action line is left whole
     assert first_sentence("Fine\nNext one. And") is None                        # the newline split takes it
+
+
+def test_what_their_words_over_the_line_are_becomes_the_one_thing_this_pace_does():
+    from jev_interaction.decisions.floor import Floor
+    telling = {"carry_on": "", "yield": "", "aside": "", "jump_in": ""}              # a pace that tells (narrate)
+    talking = {"carry_on": "", "yield": "", "finish_first": "", "jump_in": ""}       # an ordinary pace
+    pressing = {"carry_on": "", "yield": "", "overrule": "", "jump_in": ""}          # a pace that holds the floor
+    act = Floor.fact_action
+    assert act({"reaction": 0.58, "question": 0.35}, telling, 0.6) == "carry_on"
+    assert act({"stop": 0.9}, telling, 0.6) == "yield" and act({"stop": 0.5, "reaction": 0.4}, talking, 0.6) == "finish_first"
+    assert act({"question": 0.73}, telling, 0.6) == "aside" and act({"question": 0.73}, talking, 0.6) == "finish_first"
+    assert act({"backtalk": 0.8}, pressing, 0.6) == "overrule" and act({"backtalk": 0.8}, telling, 0.6) == "aside"
+    assert act({"question": 0.7}, pressing, 0.6) == "yield"                          # never left hanging
+
+
+async def test_asked_as_a_fact_a_call_for_attention_over_a_story_is_answered_and_a_reaction_is_not():
+    s, events, judge = scripted_session({"floor": {"reaction": 0.2, "question": 0.75, "stop": 0.05}}, floor_facts=True)
+    s.pace = "narrate"
+    s.speaking, s.vad.voice = True, True
+    await s.on_audio(b"\x00" * 6400)
+    await s.on_segment(Segment("喂喂喂，你好。"))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    state = [st for names, st in judge.asked if "floor" in names][-1]
+    assert isinstance(state, dict) and state["user_words_over_it"] == "喂喂喂，你好。"   # the words, in their own field
+    assert any(e.get("what") == "floor" and e.get("action") == "aside" for e in events)

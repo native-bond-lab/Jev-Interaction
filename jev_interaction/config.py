@@ -119,8 +119,11 @@ class Config:
                                        # sleep_after_s with no task either, checks on the user at most once in a quiet,
                                        # and goes to sleep where a call would be hung up
     wake_voice_ms: int = 400           # asleep, this much voice in a row wakes it
-    beside_stop_ms: int = 600          # beside its owner (a kept print): this much of their voice over its line stops the
-                                       # line at once, before any words are made out (a call waits for 1200 ms, or for Jev)
+    floor_facts: bool = False          # both talking: ask what the user's words are (reaction / stop / question / backtalk)
+                                       # and let the pace turn the likeliest into the one thing done, as our product does;
+                                       # False: the older question that mixes what they do with what the agent does
+    beside_stop_ms: int = 0            # beside its owner (a kept print): this much of their voice over its line stops the
+                                       # line at once, before any words are made out (a call waits for 1200 ms, or for Jev). 0: off
     settle_grace_s: float = 5.0        # beside the user all day (sleep_when_idle): after the few words it says on stepping
                                        # back from a conversation, this long for them to go on with it before it is quiet
     remark_gap_s: float = 120.0        # beside them all day: at least this long between two things it says of its own

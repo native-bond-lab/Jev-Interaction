@@ -52,6 +52,13 @@ class Floor(Decision):
                                     aside=pace.leads and not pace.cut_in, jump=True)
         if s._offer_elsewhere():
             criteria["elsewhere"] = Q.elsewhere(s.p.short)
+        ctx["facts"] = s.cfg.floor_facts and s.cfg.judge_provider != "bailian"
+        if ctx["facts"]:                          # what their words are; what is done about it is the pace's (fact_action)
+            ctx["criteria"] = criteria
+            question = Q.floor_facts(s.p.short)
+            if "elsewhere" in criteria:
+                question["criteria"]["elsewhere"] = criteria["elsewhere"]
+            return {"floor": question}
         if s.cfg.judge_provider == "bailian":
             questions = B.floor(criteria)
             ctx["criteria"] = questions["floor"]["criteria"]
@@ -62,6 +69,8 @@ class Floor(Decision):
     def state(self, s, ctx):
         text, m = super().state(s, ctx), ctx["now"]
         heard = m.heard or "(they have started talking over you, but no words have been recognized yet)"
+        if ctx.get("facts"):
+            return {"call": text, "agent_line": m.agent_line, "user_words_over_it": heard}
         return B.floor_state(text, m.agent_line, heard) if s.cfg.judge_provider == "bailian" else text
 
     def allowed(self, s, ctx):
@@ -79,7 +88,7 @@ class Floor(Decision):
         its own threshold, and the agent used to talk on over "let me finish!"). When the ways of stopping together
         outweigh going on and reach the pace's yield threshold, the likeliest of them is taken."""
         policy = self.policy_for(s, ctx)
-        if action != "carry_on" or not isinstance(policy, ThresholdPolicy):
+        if ctx.get("facts") or action != "carry_on" or not isinstance(policy, ThresholdPolicy):
             return action
         stops = {k: probs.get(k, 0.0) for k in STOPS if k in ctx["criteria"]}
         mass = sum(stops.values())
@@ -87,8 +96,30 @@ class Floor(Decision):
             return max(stops, key=stops.get)
         return action
 
+    @staticmethod
+    def fact_action(probs: dict, criteria: dict, yield_p: float) -> str:
+        """What is done about the likeliest fact, by what this pace can do (`criteria`: the actions it was offered).
+        Nothing they say is left hanging: unless it is a reaction, it is answered.
+
+            reaction   carry on
+            stop       the line stops, once Jev is as sure as this pace asks (yield_p); less sure, the sentence is
+                       finished and then they are answered
+            question   a pace that tells answers in a word and goes on (aside); the others finish the sentence, then answer
+            backtalk   a pace that holds the floor takes it back (overrule); telling, a word and on; else as a question"""
+        fact = max(Q.FLOOR_FACTS, key=lambda k: probs.get(k, 0.0))
+        after = "finish_first" if "finish_first" in criteria else "yield"
+        if fact == "stop":
+            return "yield" if probs.get("stop", 0.0) >= yield_p else after
+        if fact == "question":
+            return "aside" if "aside" in criteria else after
+        if fact == "backtalk":
+            return "overrule" if "overrule" in criteria else "aside" if "aside" in criteria else after
+        return "carry_on"
+
     def decided(self, s, answers, probs, ctx) -> str:
         """The policy's choice; and, when the judge answered nothing at all, what the deployment says instead."""
+        if ctx.get("facts"):
+            return self.fact_action(probs, ctx["criteria"], ctx["pace"].yield_p) if probs else no_answer()
         action = self.choose(s, answers, "floor", ctx) or "carry_on"
         return no_answer() if not probs and action == "carry_on" else action
 

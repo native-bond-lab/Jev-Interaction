@@ -1048,7 +1048,8 @@ async def beside_owner_speaking(tmp_path):
     for k in range(3):
         kept.add(-1 - k, emb.embed(b"\x01" * 32000), -20.0)
     kept.save(tmp_path / "voiceprint.npz")
-    s, events, judge = scripted_session(embedder=emb, owner_print=tmp_path / "voiceprint.npz", sleep_when_idle=True)
+    s, events, judge = scripted_session(embedder=emb, owner_print=tmp_path / "voiceprint.npz", sleep_when_idle=True,
+                                         beside_stop_ms=600)
     stops = []
 
     async def stop_line():
