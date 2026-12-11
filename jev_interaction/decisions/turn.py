@@ -192,6 +192,7 @@ class Turn(Decision):
             act = "listen" if why else "nothing"
         s.ledger.note("decision", what="turn", action=act, finished=round(finished, 3), listen=why)
         if act == "cut_in":
+            s.cut_utt, s.last_move = (s.utt.id if s.utt is not None else -1), time.monotonic()
             await s.respond("cut_in")
         elif why:
             s._spawn(s.listen_in(why))

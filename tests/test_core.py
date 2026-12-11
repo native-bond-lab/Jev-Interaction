@@ -1519,3 +1519,49 @@ def test_the_users_clock_is_told_at_pickup_when_asked_for():
     assert "time:" not in s.data_line("pickup")
     s.cfg.user_clock = "local"
     assert "on the user's clock" in s.data_line("pickup") and "time:" not in s.data_line("spoke")
+
+
+async def test_after_the_safe_word_nothing_is_said_until_they_speak_again():
+    from jev_interaction.decisions.quiet import QUIET
+    from jev_interaction.utterance import Utterance
+
+    s, events, _ = make({})
+    s.utt = Utterance(1, time.monotonic(), [])
+    await s.on_segment(Segment("red", final=False))                   # heard in the words so far
+    await asyncio.sleep(0.05)
+    assert s.safe_hold and any(e["type"] == "stop" for e in events)
+    stops = sum(e["type"] == "stop" for e in events)
+    await s.on_segment(Segment("red"))                                # the same one, closed: not a second
+    await s.on_segment(Segment("please just"))                        # the rest of what they were saying: not a turn
+    assert sum(e["type"] == "stop" for e in events) == stops and s.utt is None
+    assert QUIET.allowed(s, {"quiet_s": 60.0}) == ["wait"]
+    s.safe_at -= 10
+    await s.on_segment(Segment("Okay, I am fine now."))
+    assert not s.safe_hold
+
+
+async def test_words_over_the_end_of_a_line_are_answered_when_it_ends():
+    s, events, _ = make({})
+    over = s.ledger.said_over("Yes, at nine.")
+    s.last_over = (over, time.monotonic())
+    s._answer_tail_words()
+    await asyncio.sleep(0.05)
+    assert over not in s.ledger.turns
+    assert any(t.role == "user" and "Yes, at nine." in t.text and not t.over for t in s.ledger.turns)
+    late = s.ledger.said_over("Mm.")
+    s.last_over = (late, time.monotonic() - 10)                       # long before the line ended: only talk over it
+    s._answer_tail_words()
+    assert late in s.ledger.turns
+
+
+def test_a_line_that_took_the_floor_back_is_not_taken_back_again():
+    from jev_interaction.decisions.floor import FLOOR
+
+    s, _, _ = make({})
+    s.pace = "eager"
+    ctx = {}
+    FLOOR.questions(s, ctx)
+    offered = str(FLOOR.questions(s, {}))
+    s.moved_gen = s.gen
+    held = str(FLOOR.questions(s, {}))
+    assert "overrule" in offered and "overrule" not in held and "jump_in" not in held

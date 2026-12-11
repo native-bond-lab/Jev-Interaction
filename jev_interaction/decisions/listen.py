@@ -21,7 +21,7 @@ class Listen(Decision):
     policy = "listen"
 
     def ready(self, s, ctx):
-        return not s.speaking and not s.generating and time.monotonic() - s.listen_last >= s.cfg.listen_min_gap_s
+        return not s.safe_hold and not s.speaking and not s.generating and time.monotonic() - s.listen_last >= s.cfg.listen_min_gap_s
 
     def questions(self, s, ctx):
         if self.facts(s):

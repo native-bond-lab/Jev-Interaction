@@ -9,6 +9,7 @@ judge that fails leaves the agent carrying on.
 from __future__ import annotations
 
 import os
+import time
 
 from ..judge import bailian as B
 from ..judge import questions as Q
@@ -48,8 +49,9 @@ class Floor(Decision):
 
     def questions(self, s, ctx):
         pace = ctx["pace"] = s.params()
-        criteria = Q.floor_criteria(s.p.short, finish=not pace.leads, overrule=pace.cut_in,
-                                    aside=pace.leads and not pace.cut_in, jump=True)
+        free = s.gen != s.moved_gen and not s.safe_hold     # a line that took the floor back is not itself taken back
+        criteria = Q.floor_criteria(s.p.short, finish=not pace.leads, overrule=pace.cut_in and free,
+                                    aside=pace.leads and not pace.cut_in, jump=free)
         if s.cfg.judge_provider == "bailian" and s._offer_elsewhere():
             criteria["elsewhere"] = Q.elsewhere(s.p.short)
         ctx["facts"] = s.cfg.floor_facts and s.cfg.judge_provider != "bailian"
@@ -161,7 +163,8 @@ class Floor(Decision):
         await s.send(type="decision", what="floor", action=action, probs=probs)
         if action == "carry_on":
             if s.speaking and s.utt is not None:            # said over a line that goes on: into the call's record at once
-                s.ledger.said_over(s.utt.text, s.utt)       # (not a turn to answer); the next sound starts from nothing
+                over = s.ledger.said_over(s.utt.text, s.utt)   # (not a turn to answer, unless the line ends right
+                s.last_over = (over, time.monotonic())         # after: Session._answer_tail_words)
                 s.utt, s.judged = None, None
             elif s.utt is not None:
                 s.utt.over_ms = s.utt.over_ask_at = 0
@@ -174,6 +177,8 @@ class Floor(Decision):
             await s._stop_line()                            # the utterance goes on and is answered when it ends
         else:                                               # overrule / aside / jump_in: a word now
             await s._stop_line()
+            if action in ("overrule", "jump_in"):
+                s.moved_gen, s.last_move = s.gen, time.monotonic()
             await s.respond(action)
 
 

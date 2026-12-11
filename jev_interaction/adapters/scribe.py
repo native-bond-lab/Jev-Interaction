@@ -33,6 +33,9 @@ class ScribeRealtime:
                 kind, text = m.get("message_type"), (m.get("text") or "").strip()
                 if text and kind in ("committed_transcript", "partial_transcript"):
                     await self.queue.put(Segment(text, final=kind == "committed_transcript"))
+                elif m.get("error"):              # the vendor says the stream is broken and keeps the socket open:
+                    break                         # ended here, the session rebuilds it at once (it used to notice
+                                                  # only after twelve seconds without a result)
         finally:
             await self.queue.put(None)
 

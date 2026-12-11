@@ -193,6 +193,13 @@ class Session:
         self.silence_ms = 0
         self.judged: dict | None = None          # the latest turn answer for the open utterance
         self.speaking = False                    # the client is playing a line of the agent's
+        # From our product's engine. After the safe word nothing is said of its own accord until they speak again
+        # (safe_hold), and the words still coming in its wake are not a turn (SAFE_TAIL_S). A line that took the floor
+        # back, or jumped in, is not itself taken back or jumped (moved_gen); one cut-in to an utterance (cut_utt), and
+        # MOVE_COOLDOWN_S between two such moves: in a pushy pace it could chain them over the user.
+        self.safe_hold, self.safe_at = False, 0.0
+        self.moved_gen, self.cut_utt, self.last_move = -1, -1, 0.0
+        self.last_over = None                     # (turn, when): their words over the end of a line (_answer_tail_words)
         self.speaking_until = 0.0                # when the lines already sent must be over by, however the client reports
         self.voice_since_result = 0.0            # ms of voice heard since the recognizer last produced anything
         self.voice_since_final = 0.0             # voiced time since the last final, including across partial results
@@ -372,8 +379,6 @@ class Session:
 
         This used to `await asr.send(pcm)` right here, inside the socket's read loop: a pushy recognizer socket stalled the
         loop, the client's sends stalled behind it, and the microphone went silent in bursts (heartbeats of 50, 3, 0)."""
-        if self.asr_restarting:
-            return
         if self._asr_in is None:
             self._asr_in = asyncio.Queue(maxsize=400)
             self._asr_task = asyncio.create_task(self._feed_asr())
@@ -394,8 +399,8 @@ class Session:
                     self.rec.write("asr", what="keepalive silence frame")
             if pcm is None:
                 return
-            if self.asr_restarting:
-                continue
+            while self.asr_restarting and not self.closed:    # what they say while the stream is rebuilt is kept and
+                await asyncio.sleep(0.05)                     # sent to the new one (it used to be thrown away)
             generation = self._asr_generation
             try:
                 async with self._asr_send_lock:
@@ -530,6 +535,7 @@ class Session:
                 if self.last_kind not in self.UNPROMPTED:
                     self.rest_since = self.idle_since
                 self._reset_quiet()
+                self._answer_tail_words()
                 if self.hanging_up:
                     await self.send(type="hangup")
         elif msg.get("type") == "sleep":          # the client puts it to sleep (a key, a click on the pet) ...
@@ -638,9 +644,15 @@ class Session:
             if seg.final:
                 self.rec.write("echo", text=text)   # the agent's own line, back through the microphone: nobody said it
             return
-        if seg.final and any(says(text, w) for w in self.safe_words):
-            await self.safe_word(text)
-            return
+        if (seg.final or self.utt is not None) and any(says(text, w) for w in self.safe_words):
+            if time.monotonic() - self.safe_at >= self.SAFE_TAIL_S:    # heard in the words so far: it does not wait for
+                await self.safe_word(text)                             # the sentence to close; the same one again is not
+            return                                                     # a second
+        if seg.final and self.safe_hold:
+            if time.monotonic() - self.safe_at < self.SAFE_TAIL_S:
+                self.rec.write("safe_tail", text=text)                 # the rest of what they were saying: not a turn
+                return
+            self.safe_hold = False                                     # they speak again: the call goes on
         if seg.final:                             # quiet mode: they asked for it, and they end it by talking to us again
             self.quiet_at_open_hint = self.quiet_mode()   # remembered before their words end the quiet
             self.quiet_at_open = self.quiet_at_open_hint   # VAD may have opened this utterance before its final words
@@ -1321,8 +1333,8 @@ class Session:
                 await asyncio.wait_for(self._asr_send_lock.acquire(), self.ASR_RESTART_LOCK_TIMEOUT_S)
                 acquired = True
                 queued = 0
-                if self._asr_in is not None:
-                    while not self._asr_in.empty():
+                if self._asr_in is not None and self.recognizer_factory is None:   # a rebuilt stream hears what was
+                    while not self._asr_in.empty():                                # said meanwhile (the queue's 8 s)
                         try:
                             self._asr_in.get_nowait()
                             queued += 1
@@ -2106,7 +2118,29 @@ class Session:
                        gen=old_gen)
         return True
 
+    SAFE_TAIL_S = 2.5
+    MOVE_COOLDOWN_S = 2.5
+    TAIL_ANSWER_S = 2.5
+
+    def _answer_tail_words(self) -> None:
+        """The line has just ended. Words they said over its last moments, with nothing since, were their answer to it
+        (they start answering a question as it finishes being asked): a turn, answered now. They used to go on the
+        record as talk over the line and were never answered."""
+        over, self.last_over = self.last_over, None
+        if over is None or self.utt is not None or self.generating or self.safe_hold or self.asleep:
+            return
+        turn, when = over
+        if time.monotonic() - when > self.TAIL_ANSWER_S or not self.ledger.turns or self.ledger.turns[-1] is not turn:
+            return
+        self.ledger.turns.pop()
+        self._open_utterance()
+        self.utt.over = False
+        self.utt.segments.append((time.monotonic(), turn.text))
+        self.rec.write("respond", what="words over the end of the line: answered as a turn", text=turn.text[:80])
+        self._spawn(self.respond("spoke"))
+
     async def safe_word(self, text: str):
+        self.safe_hold, self.safe_at = True, time.monotonic()
         await self._stop_line()
         self.utt = None
         self.pace = self.cfg.start_pace

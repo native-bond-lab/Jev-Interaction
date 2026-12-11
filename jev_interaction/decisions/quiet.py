@@ -95,6 +95,8 @@ class Quiet(Decision):
         return B.quiet_state(text, m.agent_line, said[-1] if said else "", m.quiet_s, m.spoke_into_quiet, s.pace)
 
     def allowed(self, s, ctx):
+        if s.safe_hold:                        # the safe word: nothing is said until they speak again
+            return ["wait"]
         if s.quiet_mode():                     # they asked for quiet: the silence is theirs, nothing is said into it
             return ["wait"]
         if not lead_enabled():                 # a companion on a desk: nothing is said into a silence of its own accord
