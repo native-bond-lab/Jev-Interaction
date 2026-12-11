@@ -1001,7 +1001,7 @@ async def test_with_their_kept_print_a_colleagues_voice_does_not_wake_it_and_the
     assert not s.asleep and {"type": "wake", "why": "voice"} in events
 
 
-async def test_a_voice_that_only_sounds_a_little_like_theirs_gets_a_second_look_and_does_not_wake_it(tmp_path):
+async def test_a_voice_that_only_sounds_a_little_like_theirs_gets_a_second_look_before_it_wakes(tmp_path):
     import numpy as np
 
     from jev_interaction.voiceprint import Voiceprint
@@ -1027,8 +1027,9 @@ async def test_a_voice_that_only_sounds_a_little_like_theirs_gets_a_second_look_
     for _ in range(15):                                                  # three seconds of a colleague who sounds alike
         await s.on_audio(b"\x05" * 6400)
     checks = [r for r in s.rec.rows if r.get("what") == "wake check"] if hasattr(s.rec, "rows") else None
-    assert s.asleep and not any(e.get("type") == "wake" for e in events)
     assert checks is None or [c["again"] for c in checks][:2] == [False, True]
+    assert not s.asleep                                                  # still unsure after two looks: it wakes, and
+                                                                         # who the words are for is Jev's to say
 
 
 def test_a_kept_print_is_not_pushed_out_or_taught_by_what_a_call_hears(tmp_path):
@@ -1188,11 +1189,15 @@ def test_a_kept_print_keeps_learning_and_tells_apart_someone_who_sounds_alike(tm
     assert vp.judge(v(1.0, 0.3), None, 3000)["label"] == "caller"      # their own voice is still theirs
     mine_today = v(0.8, 0.0, 0.6)
     vp.learn(mine_today, 0.8)
-    vp.learn(v(0.52, 0.0, 0.85), 0.52)                       # not surely theirs: not kept
+    for _ in range(3):
+        vp.learn(v(0.8, 0.0, 0.6), 0.45)                     # a thin print takes a voice nearer theirs than not ...
+    assert len(vp.learned) == 3
+    vp.learn(v(0.52, 0.0, 0.85), 0.45)                       # ... and with six voices it wants to be sure
+    assert len(vp.learned) == 3
     vp.save(path)
 
     again = Voiceprint(same=0.5, other=0.3)
-    assert again.load(path) and len(again.others) == 1 and len(again.entries) == 4
+    assert again.load(path) and len(again.others) == 1 and len(again.entries) == 6
     assert again.judge(alike, None, 3000)["label"] == "other"
     again.not_theirs(mine_today)                             # their own voice put down as someone else's by mistake
     again.learn(v(0.82, 0.0, 0.57), 0.9)                     # ... is taken back by a sentence surely theirs

@@ -852,6 +852,10 @@ class Session:
             label = (u.who or {}).get("label")
             if label in ("caller", "other"):
                 return
+            if label == "unknown" and self.silence_ms >= 300 and not continue_until_verdict:
+                return                            # they have stopped: there is no more of the voice to hear, and another
+                                                  # look says the same. Waiting for one put 1.25 s on every answer of a
+                                                  # call whose print was thin
             now = time.monotonic()
             if label == "unknown" and unknown_at is None:
                 unknown_at = now
@@ -1108,8 +1112,10 @@ class Session:
             self._spawn(self._learn_name())
         if self.embedder is None or u.speech_ms < self.cfg.voice_enroll_ms or (u.who or {}).get("label") == "other":
             return
-        if self.voiceprint.owner and (u.who or {}).get("label") != "caller":
-            return                                # a kept print learns only from a voice it already knows as theirs
+        if (self.voiceprint.owner and (u.who or {}).get("label") != "caller"
+                and not self.voiceprint.takes((u.who or {}).get("sim"))):
+            return                                # a kept print learns only from a voice it already knows as theirs,
+                                                  # or, while it is thin, one nearer theirs than not (Voiceprint.takes)
         emb = (u.who or {}).get("emb")
         if emb is None:
             emb = await self._embed(u)
@@ -1795,9 +1801,9 @@ class Session:
                                                   # colleague woke it twenty times in half an hour, and was answered
                                                   # once): another second is heard before deciding
             self.wake_wait_ms = 0
-            if who["label"] == "other" or (emb is not None and who["label"] == "unknown"):
-                self.wake_ms = 0                  # not their voice, or still not clearly theirs: it stays as it was
-                return
+            if who["label"] == "other":           # not their voice (the second look had twice as much of it to tell): it
+                self.wake_ms = 0                  # stays as it was. Still unsure, it wakes: a thin print leaves its own
+                return                            # owner unsure, and who the words are for is asked of Jev once awake
         self.preroll.clear()
         await self.wake("voice")
         for i in range(0, len(held), frame):
