@@ -1387,3 +1387,13 @@ async def test_a_recognizer_restarted_in_place_gets_a_reader_for_its_fresh_strea
     assert asr.restarts == 1 and asr.streams == 2
     assert not s._asr_segments_task.done()
     s._asr_segments_task.cancel()
+
+
+def test_the_first_sentence_of_a_reply_goes_out_before_the_rest_is_written():
+    from jev_interaction.adapters.base import first_sentence
+    assert first_sentence("还行啊，该推的都在往前推。") is None                 # nothing after it yet: it may not be the end
+    assert first_sentence("还行啊，该推的都在往前推。测试") == 13
+    assert first_sentence("Sure. I will") == 6 and first_sentence("It is 3.5 percent") is None
+    assert first_sentence("真的？！那") == 4 and first_sentence("好。那") is None  # too short to stand alone
+    assert first_sentence("/task agent fix it. now") is None                     # an action line is left whole
+    assert first_sentence("Fine\nNext one. And") is None                        # the newline split takes it

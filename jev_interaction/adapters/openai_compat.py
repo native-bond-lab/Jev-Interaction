@@ -10,6 +10,7 @@ import json
 import os
 from urllib.parse import urlparse
 
+from .base import first_sentence
 from .http import client
 
 
@@ -41,7 +42,7 @@ class OpenAICompatResponder:
 
     async def lines(self, messages, max_tokens=160):
         body = {"model": self.model, "messages": messages, "stream": True, "max_tokens": max_tokens, "temperature": self.temperature}
-        buf = ""
+        buf, early = "", True
         http = self._http
         for attempt in (0, 1):
             async with http.stream("POST", f"{self.base_url}/chat/completions", headers={"Authorization": f"Bearer {self.key}"},
@@ -62,7 +63,13 @@ class OpenAICompatResponder:
                     while "\n" in buf:
                         line, buf = buf.split("\n", 1)
                         if line.strip():
+                            early = False
                             yield line.strip()
+                    cut = first_sentence(buf) if early else None
+                    if cut:                               # the first sentence goes to the voice while the rest is written
+                        early = False
+                        yield buf[:cut].strip()
+                        buf = buf[cut:]
                 break
         if buf.strip():
             yield buf.strip()
