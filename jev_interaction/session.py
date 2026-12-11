@@ -215,8 +215,11 @@ class Session:
                                      self.cfg.far_db or 10.0, self.cfg.voice_verdict_ms)
         # owner_print: the file of the owner's kept print (their own machine). With one, the voice is known from the
         # first word, and a sound that is clearly not theirs does not wake a quiet session (_doze)
-        if embedder is not None and owner_print is not None:
-            self.voiceprint.load(owner_print)
+        # No kept print yet: the first call is where they meet. It asks them to talk for a moment (start), and what they
+        # then say to it becomes the kept print (_meet): no command to run, nothing to read aloud.
+        self.owner_print = owner_print if embedder is not None else None
+        self.meeting = self.owner_print is not None and not self.voiceprint.load(self.owner_print)
+        self.meeting_audio = bytearray()
         self.wake_wait_ms = 0                    # asleep with a kept print: audio heard since enough voice to wake
         self.other_speaker_active = False
         self.other_speaker_quiet_ms = 0
@@ -265,6 +268,10 @@ class Session:
         self._spawn(self._tick_loop())
         self._reset_quiet()
         if greet:
+            if self.meeting:
+                self.ledger.event("(this is the first time you talk with them here, and you do not know their voice yet. "
+                                  "As you greet them, ask them to just talk to you for a little while, about anything, so "
+                                  "that you can tell their voice from other people's in the room)")
             await self.respond("pickup")
 
     async def close(self):
@@ -996,6 +1003,8 @@ class Session:
 
     async def _enroll(self, u: Utterance) -> None:
         """An answered utterance teaches the caller's print, unless it was judged someone else's."""
+        if self.meeting and self.embedder is not None and self.embedder.ready:
+            await self._meet(u)
         if self.embedder is None or u.speech_ms < self.cfg.voice_enroll_ms or (u.who or {}).get("label") == "other":
             return
         if self.voiceprint.owner and (u.who or {}).get("label") != "caller":
@@ -1006,6 +1015,36 @@ class Session:
         if emb is not None:
             self.voiceprint.add(u.id, emb, u.level)
             self.rec.write("voice_enroll", utt=u.id, n=len(self.voiceprint.entries))
+
+    MEET_SECONDS = 8.0                   # this much of their voice, over the words it answered, makes the kept print
+
+    async def _meet(self, u: Utterance) -> None:
+        """The first call on their machine: the words it answers are gathered until there is enough voice to know them
+        by, then kept (embeddings in the home folder, never the audio) and they are told."""
+        self.meeting_audio.extend(u.audio)
+        del self.meeting_audio[:-(self.cfg.sample_rate * 2 * 40)]
+        parts, level, seconds = voiced_parts(bytes(self.meeting_audio), self.cfg.sample_rate, self.cfg.frame_ms,
+                                             self.ENROLL_SECONDS_PER_PART)
+        if seconds < self.MEET_SECONDS:
+            return
+        embs = [e for e in [await asyncio.to_thread(self.embedder.embed, p) for p in parts] if e is not None]
+        if len(embs) < MIN_ENROLL:
+            return
+        self.voiceprint.clear()
+        self.voiceprint.owner = True
+        for k, emb in enumerate(embs):
+            self.voiceprint.add(-1 - k, emb, level)
+        self.meeting = False
+        self.meeting_audio.clear()
+        try:
+            self.voiceprint.save(self.owner_print)
+        except OSError as exc:
+            self.rec.write("voice_enroll", source="met", error=f"{type(exc).__name__}: {str(exc)[:120]}")
+            return
+        self.rec.write("voice_enroll", source="met", n=len(embs), voiced_s=round(seconds, 1))
+        self.ledger.event("(you know their voice now, and will from now on: other people talking nearby are not taken "
+                          "for them. Let them know in a few words when you next speak)")
+        await self.send(type="voiceprint", state="kept")
 
     async def _not_for_me(self, why: str):
         """The words were someone else's: not answered, not added to the history; the line goes on."""

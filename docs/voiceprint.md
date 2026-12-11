@@ -3,15 +3,19 @@
 A desk companion sits in a room with other people in it. Without knowing its owner's voice it answers a colleague who
 talks beside them, and their talk wakes it from its quiet.
 
-## Keep your voice on your machine
+## It gets to know you on the first call
 
-```bash
-pip install "jev-interaction[local]"     # includes the speaker model's runtime (sherpa-onnx, no torch)
-jev-interaction voiceprint               # talk for 12 seconds
-```
+Nothing to run. The first time voice interaction starts on a machine, the companion says it does not know your voice
+yet and asks you to just talk to it for a little while. What you say is answered as usual; once it has heard about
+eight seconds of your voice it keeps the print and tells you so. From the next call on it knows you from the first word.
 
 What is kept is `voiceprint.npz` in the home folder (`~/.jev-interaction/`): a few vectors that describe the voice and
-how loud it was. No audio is written anywhere. `jev-interaction voiceprint --forget` deletes it.
+how loud it was. No audio is written anywhere. So start it the first time when the voice in the room is yours.
+
+    jev-interaction voiceprint --forget      # forget it: the next call gets to know you again
+    jev-interaction voiceprint               # or record it yourself: talk for 12 seconds
+
+The speaker model's runtime comes with `pip install "jev-interaction[local]"` (sherpa-onnx, no torch).
 
 With a kept print, on a call server started for a harness:
 

@@ -1015,3 +1015,25 @@ def test_a_kept_print_is_not_pushed_out_or_taught_by_what_a_call_hears(tmp_path)
         vp.add(uid, a[0], -20.0)
     assert [e[0] for e in vp.entries][:2] == [-1, -2] and len(vp.entries) == ENROLL_MAX + 2
     assert not Voiceprint().load(tmp_path / "missing.npz")
+
+
+async def test_the_first_call_on_their_machine_asks_to_hear_them_and_keeps_the_voice_it_then_answers(tmp_path):
+    from types import SimpleNamespace
+
+    from jev_interaction.testing import FakeEmbedder, scripted_session
+    from jev_interaction.voiceprint import Voiceprint
+    path = tmp_path / "voiceprint.npz"
+    s, events, judge = scripted_session(embedder=FakeEmbedder(), owner_print=path)
+    assert s.meeting
+    await s.start()
+    await settle()
+    assert any("do not know their voice yet" in t.text for t in s.ledger.turns)       # the greeting asks them to talk
+    await s._meet(SimpleNamespace(audio=b"\x01" * 32000 * 5))                          # five seconds: not enough yet
+    assert s.meeting and not path.exists()
+    await s._meet(SimpleNamespace(audio=b"\x01" * 32000 * 4))
+    assert not s.meeting and s.voiceprint.owner and {"type": "voiceprint", "state": "kept"} in events
+    assert any("you know their voice now" in t.text for t in s.ledger.turns)
+    again = Voiceprint()
+    assert again.load(path) and again.owner                                            # the next call knows them at once
+    s2, _, _ = scripted_session(embedder=FakeEmbedder(), owner_print=path)
+    assert not s2.meeting

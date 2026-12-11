@@ -151,7 +151,7 @@ async def close_scripted_sessions() -> None:
 
 
 def scripted_session(answers: dict | None = None, policies: dict | None = None, profile: Profile | None = None,
-                     send: Callable[[dict], Awaitable[None]] | None = None, embedder=None, sound=None, executors=None,
+                     send: Callable[[dict], Awaitable[None]] | None = None, embedder=None, sound=None, executors=None, owner_print=None,
                      **config) -> tuple[Session, list[dict], FakeJudge]:
     """A session on fakes, plus the list its events land in and its judge. `config` overrides Config fields."""
     events: list[dict] = []
@@ -164,7 +164,7 @@ def scripted_session(answers: dict | None = None, policies: dict | None = None, 
     judge = FakeJudge(answers)
     s = Session(profile or Profile("Mara Quinn", task="A companion who chats.", manner="Chatty listener."), send=collect,
                 judge=judge, recognizer=FakeRecognizer(), responder=FakeResponder(), vad=FakeVAD(), config=cfg,
-                embedder=embedder, sound=sound, executors=executors)
+                embedder=embedder, sound=sound, executors=executors, owner_print=owner_print)
     _scripted_sessions.append(s)
     return s, events, judge
 
