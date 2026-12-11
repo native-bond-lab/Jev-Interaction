@@ -69,6 +69,7 @@ def _voiceprint(a: argparse.Namespace) -> int:
         print('Needs the microphone: pip install "jev-interaction[local]"')
         return 1
     from jev_interaction.adapters import registry
+    from jev_interaction.local import device
     from jev_interaction.utterance import frame_db
     from jev_interaction.voiceprint import MIN_ENROLL, Voiceprint, voiced_parts
     embedder = registry.create("voiceprint", registry.selected("voiceprint") or "sherpa")
@@ -91,7 +92,7 @@ def _voiceprint(a: argparse.Namespace) -> int:
     mic = microphone()
     next(mic)
     capture = miniaudio.CaptureDevice(input_format=miniaudio.SampleFormat.SIGNED16, nchannels=1, sample_rate=16000,
-                                      buffersize_msec=100, device_id=None)
+                                      buffersize_msec=100, device_id=device("capture", a.mic))
     print(f"Talk as you would to it, anything at all, in the languages you use, until it has heard {a.seconds:.0f} "
           "seconds of your voice (pauses do not count). Go.", flush=True)
     capture.start(mic)
@@ -99,7 +100,15 @@ def _voiceprint(a: argparse.Namespace) -> int:
     while seconds < a.seconds and time.monotonic() - started < max(60.0, a.seconds * 5):
         time.sleep(0.5)                           # it used to stop after twelve seconds by the clock: talking as people
         seconds = voiced_parts(bytes(heard))[2]   # do, with pauses, that held five of voice, and nothing was kept
-        print(f"\r  {min(seconds, a.seconds):4.1f} / {a.seconds:.0f} s", end="", flush=True)
+        level = frame_db(bytes(heard[-6400:])) if heard else -120.0
+        print(f"\r  {min(seconds, a.seconds):4.1f} / {a.seconds:.0f} s   level {level:6.1f} dB ", end="", flush=True)
+        if time.monotonic() - started > 3 and frame_db(bytes(heard)) < -90:   # digital silence: not a quiet room
+            names = ", ".join(d["name"] for d in miniaudio.Devices().get_captures())
+            print("\nThe microphone gives pure silence. Either this terminal has no permission for it (System Settings > "
+                  "Privacy & Security > Microphone), or the system input is one that is not live.\n"
+                  f"Inputs here: {names}\nPick one with --mic, e.g.  jev-interaction voiceprint --mic MacBook")
+            capture.close()
+            return 1
     print()
     capture.close()
     parts, level, seconds = voiced_parts(bytes(heard))
@@ -153,6 +162,7 @@ def main(argv: list[str] | None = None) -> int:
     r.set_defaults(run=lambda a: __import__("asyncio").run(R.run(a)))
     v = sub.add_parser("voiceprint", help="keep your voice on this machine, so the desk companion answers only you")
     v.add_argument("--seconds", type=float, default=12.0, help="how long to listen (default 12)")
+    v.add_argument("--mic", default=os.getenv("JEV_LOCAL_MIC") or "", help="a part of the microphone's name (default: the system input)")
     v.add_argument("--home")
     v.add_argument("--forget", action="store_true", help="delete the kept print")
     v.set_defaults(run=_voiceprint)
