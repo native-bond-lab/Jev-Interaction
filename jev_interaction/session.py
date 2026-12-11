@@ -37,6 +37,7 @@ from . import tasks as T
 from .adapters.base import VAD, Recognizer, Responder, Segment
 from .config import Config, Pace, barge_stop_after_ms
 from .decisions import DECISIONS, Decision
+from .decisions import remark as session_remark
 from .decisions import report as task_report
 from .judge import JevClient
 from .judge.client import probs as P
@@ -234,6 +235,10 @@ class Session:
         self.stretch_turns = 0                   # the user's turns since it last stepped back
         self.settled = False                     # it has said its few words on stepping back and waits to go quiet
         self.typed_at = 0.0                      # when they last typed to the harness instead of speaking
+        self.seen: list[str] = []                # what happened in the session they work in, not yet spoken of
+        self.remark_due = False                  # that session reached a pause: is any of it worth a word?
+        self.remark_at = 0.0                     # nothing of its own accord about the session before this
+        self.remarks_unanswered = 0              # such words in a row they let pass
         self.busy: set[str] = set()              # decisions with a question out to Jev right now
         self._tasks: set[asyncio.Task] = set()
         self.closed = False
@@ -1431,6 +1436,10 @@ class Session:
                 if due is not None:
                     self._spawn(self._task_report_check(due, self.gen))
                     return True
+        if self.remark_due and self._remark_open(now):
+            self.remark_due = False
+            self._spawn(self._remark_check(self.gen))
+            return True
         if self.asleep:
             return True
         if self.cfg.sleep_after_s is not None and rest_s >= self.cfg.sleep_after_s and (self.open_tasks() or self.cfg.sleep_when_idle):
@@ -1443,6 +1452,53 @@ class Session:
             await self.sleep("task" if self.open_tasks() else "quiet")
             return True
         return False
+
+    SEEN_MAX = 16
+
+    def observe(self, text: str, *, pause: bool = False) -> None:
+        """Something happened in the session the user works in (the harness tells it: harness.py). Kept until the agent
+        next speaks of it; `pause`: that work has stopped for now, the moment a word about it could fall."""
+        text = " ".join((text or "").split())
+        if text and (not self.seen or self.seen[-1] != text):
+            self.seen = (self.seen + [text])[-self.SEEN_MAX:]
+        if pause and self.seen:
+            self.remark_due = True
+
+    def seen_lines(self) -> list[str]:
+        return list(self.seen)
+
+    def _remark_open(self, now: float) -> bool:
+        """May it say something of its own accord about their session now? The engine's part: nobody has the floor,
+        they have not asked for quiet, the last such word is far enough back, and they have not let two pass."""
+        from .decisions.quiet import lead_enabled
+        return (self.cfg.sleep_when_idle and lead_enabled() and not self.quiet_mode() and self.remarks_unanswered < 2
+                and now >= self.remark_at and "remark" not in self.busy)
+
+    async def _remark_check(self, gen: int) -> None:
+        self.busy.add("remark")
+        try:
+            was_beside = self.asleep
+            answers = await self._ask("remark", session_remark.QUESTION, session_remark.state(self))
+            if (self.closed or gen != self.gen or self.utt is not None or self.speaking or self.generating
+                    or self.quiet_mode() or not self.seen):
+                return
+            score = round(P(session_remark.B.merge(answers), "remark").get("worth_saying", 0.0), 3)
+            if not session_remark.worth_saying(answers):
+                self.rec.write("remark", action="held", worth_saying=score)
+                return
+            self.rec.write("remark", action="say", worth_saying=score)
+            seen, self.seen = self.seen, []
+            self.ledger.event("(in the session they are working in, since you last spoke of it:\n"
+                              + "\n".join(seen) + ")")
+            await self.respond("remark")
+            turn = self.replies.get(self.gen)
+            if turn is not None and turn.text:
+                self.remark_at = time.monotonic() + self.cfg.remark_gap_s * 2 ** self.remarks_unanswered
+                self.remarks_unanswered += 1
+            elif was_beside:                      # it read what happened and had nothing to say: quiet as before
+                await self.sleep("quiet")
+        finally:
+            self.busy.discard("remark")
 
     def typed(self) -> None:
         """They typed to the harness: here, and at the keyboard (Config.typing_hold_s)."""
@@ -1577,7 +1633,7 @@ class Session:
                         accent=(new.extra.get("display") or {}).get("accent"))
         await self.respond("take_over", who=old.short)
 
-    UNPROMPTED = ("lead", "check", "hangup", "settle")   # lines the agent says into a quiet on its own
+    UNPROMPTED = ("lead", "check", "hangup", "settle", "remark")   # lines the agent says into a quiet on its own
 
     async def respond(self, kind: str, quiet_s: float = 0.0, who: str = "", task_ids: set[int] | None = None):
         self.gen += 1
@@ -1615,6 +1671,7 @@ class Session:
             await self.send(type="user", text=text, partial=False)
             self.user_turns += 1
             self.stretch_turns += 1
+            self.remarks_unanswered = 0
             self.from_beside = self.settled = False   # answered: the words were for it, and the conversation is on
             self.user_pending = False             # this line is the answer to what they said
             self.spoke_into_quiet = 0
@@ -1675,6 +1732,8 @@ class Session:
                 except Exception as exc:  # noqa: BLE001 - the provider refused, timed out or dropped the stream
                     error = f"{type(exc).__name__}: {str(exc)[:160]}"
                 if turn.text or turn.acts or gen != self.gen:
+                    break
+                if kind == "remark" and not error:    # it may have nothing to say: that is an answer, not a failure
                     break
                 self.rec.write("no_reply", gen=gen, kind=kind, attempt=attempt, error=error)
                 if attempt == 2:                      # twice nothing: the page is told, the quiet question takes it from here

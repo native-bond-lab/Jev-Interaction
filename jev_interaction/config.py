@@ -121,6 +121,9 @@ class Config:
     wake_voice_ms: int = 400           # asleep, this much voice in a row wakes it
     settle_grace_s: float = 5.0        # beside the user all day (sleep_when_idle): after the few words it says on stepping
                                        # back from a conversation, this long for them to go on with it before it is quiet
+    remark_gap_s: float = 120.0        # beside them all day: at least this long between two things it says of its own
+                                       # accord about their session; doubled for each one they let pass, and after
+                                       # two in a row left unanswered it says none until they speak
     typing_hold_s: float = 30.0        # they typed to the harness this recently: they are here and at the keyboard, so
                                        # nothing is said into the quiet of its own accord
     sleep_preroll_ms: int = 1200       # asleep, the last of the audio is kept this far back and heard on waking, so the

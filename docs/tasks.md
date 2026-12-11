@@ -93,6 +93,15 @@ With a harness connected (`Config.sleep_when_idle`) the voice is not a call that
   sound with no words does the same; two seconds of voice with no words is asked to be repeated.
 - They typed to the harness within `Config.typing_hold_s`: nothing is said into the quiet of its own accord.
 
+### A word of its own about their session
+
+The voice sees the session the user works in: what they typed, what the harness wrote back, a step that failed
+(`Session.observe`, fed by the hub). When a turn of that session ends, Jev is asked one fact (`decisions/remark.py`):
+is there something in it a person beside them would say out loud, or is it routine? Worth saying, the responder reads
+the same account and writes one short line, or nothing. Then at least `Config.remark_gap_s` passes before the next,
+doubled for each one the user lets pass; after two in a row left unanswered it says none until they speak. Work the
+voice has a task for is told through that task, not this way.
+
 ## Not there yet
 
 - Whether this is the moment to tell the news is a clock, not a question to Jev.

@@ -122,6 +122,7 @@ none of them has been tuned on recorded calls yet.
 | `sleep_preroll_ms` | 1200 | asleep, the last of the audio is kept this far back and heard on waking, so the words that woke it are not lost |
 | `settle_grace_s` | 5.0 | beside the user all day (`sleep_when_idle`): after the few words it says on stepping back from a conversation, this long for them to go on with it before it is quiet |
 | `typing_hold_s` | 30.0 | they typed to the harness this recently: nothing is said into the quiet of its own accord |
+| `remark_gap_s` | 120.0 | beside the user all day: at least this long between two things it says of its own accord about their session; doubled for each one they let pass, none after two left unanswered until they speak |
 
 While a task is unfinished the call is not hung up.
 

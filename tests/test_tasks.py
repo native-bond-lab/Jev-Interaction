@@ -907,3 +907,68 @@ async def test_a_report_heard_to_its_end_is_told_even_when_its_idle_arrives_afte
 
     assert not s.tasks[0].news
     assert gen not in s.pending_task_reports
+
+
+# ---------------------------------------------------------------------- a word of its own about their session
+WORTH = {"remark": {"worth_saying": 0.9, "routine": 0.1}, "remark__r": {"worth_saying": 0.9, "routine": 0.1}}
+ROUTINE = {"remark": {"worth_saying": 0.1, "routine": 0.9}, "remark__r": {"worth_saying": 0.1, "routine": 0.9}}
+
+
+async def beside(answers, said=()):
+    s, events, judge = scripted_session(answers, sleep_when_idle=True)
+    s.llm.out = tuple(said)
+    s.quiet_marks = []
+    await idle(s, ago=61.0)
+    await s.tick()
+    assert s.asleep
+    return s, events, judge
+
+
+async def test_beside_them_something_worth_saying_in_their_session_is_said_once_the_work_pauses():
+    s, events, judge = await beside(WORTH, said=("The tests are red: two of them.",))
+    s.observe('they typed to Claude Code: "run the tests"')
+    await s.tick()
+    await settle()
+    assert not lines(events) and not judge.asked                         # work under way is not a moment for it
+    s.observe('Claude Code finished and wrote: "2 of 40 tests fail."', pause=True)
+    await s.tick()
+    await settle()
+    assert lines(events) == ["The tests are red: two of them."]
+    assert "2 of 40 tests fail." in "\n".join(str(m) for m in s.llm.seen[-1])   # the responder read what happened
+    assert not s.seen and s.remarks_unanswered == 1 and s.remark_at > time.monotonic() + 60
+
+
+async def test_routine_work_in_their_session_is_left_for_them_to_read():
+    s, events, judge = await beside(ROUTINE, said=("Never said.",))
+    s.observe('Claude Code finished and wrote: "Renamed the variable."', pause=True)
+    await s.tick()
+    await settle()
+    assert judge.asked and not lines(events) and s.asleep and s.remarks_unanswered == 0
+
+
+async def test_the_responder_may_read_what_happened_and_say_nothing():
+    s, events, judge = await beside(WORTH, said=())
+    s.observe('Claude Code finished and wrote: "Done."', pause=True)
+    await s.tick()
+    await settle()
+    assert not lines(events) and s.asleep and s.remarks_unanswered == 0
+    assert not [e for e in events if e["type"] == "error"]
+
+
+async def test_words_of_its_own_they_let_pass_come_less_often_and_then_not_at_all_until_they_speak():
+    s, events, judge = await beside(WORTH, said=("One.",))
+    for expected in (1, 2):
+        s.observe(f'Claude Code finished and wrote: "result {expected}"', pause=True)
+        s.remark_at = 0.0
+        await s.tick()
+        await settle()
+        await s.on_client({"type": "playback", "state": "playing", "gen": s.gen})
+        await s.on_client({"type": "playback", "state": "idle", "gen": s.gen})
+        assert s.remarks_unanswered == expected
+    assert s.remark_at > time.monotonic() + 2 * s.cfg.remark_gap_s - 5   # the second one doubled the wait
+    said = len(lines(events))
+    s.observe('Claude Code finished and wrote: "result 3"', pause=True)
+    s.remark_at = 0.0
+    await s.tick()
+    await settle()
+    assert len(lines(events)) == said                                    # two let pass: none until they speak

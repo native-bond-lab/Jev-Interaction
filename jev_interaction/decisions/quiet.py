@@ -104,8 +104,9 @@ class Quiet(Decision):
         out = allowed(ctx["quiet_s"], s.spoke_into_quiet, lead_after_s=s.params().lead_after_s,
                       check_after_s=s.cfg.check_min_quiet_s, hangup_after_s=s.cfg.hangup_min_quiet_s)
         if s.cfg.sleep_when_idle:              # beside them all day: it never asks whether they are still there (it is
-            if s.typing():                     # the one that stays), says nothing while they are at the keyboard, and
-                return ["wait"]                # "the call has ended" steps it back instead of hanging up
+            if s.typing() or s.last_kind == "remark":   # the one that stays), says nothing while they are at the
+                return ["wait"]                # keyboard or after a word of its own they let pass, and "the call has
+                                               # ended" steps it back instead of hanging up
             return [x for x in out if x != "check"]
         return [x for x in out if x != "hang_up"] if s.open_tasks() else out
 
