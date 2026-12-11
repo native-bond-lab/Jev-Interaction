@@ -17,8 +17,12 @@ So the session works as it always does, on its own model; the talking is done by
 user chose (JEV_FAST_MODEL, Claude Code's own: adapters/claude_cli.py). No channel and no launch flag are involved.
 
 Claude Code's hooks report what the session is doing by calling a fourth tool, `hook`, which the model is never shown
-(hooks of type mcp_tool): a prompt typed, a tool about to run, a permission asked, the turn ended. While voice
-interaction is on, the Stop hook is answered with "call listen": the loop does not end because a turn did.
+(hooks of type mcp_tool): a prompt typed, a tool about to run, a permission asked, the turn ended.
+
+Between requests the session is idle, so the keyboard is the user's and slash commands run at once. A second Stop hook
+(bin/wait.mjs, asyncRewake) waits in the background and wakes the session with the next thing asked out loud
+(`rewakes`). The older loop, one endless turn of `listen` calls kept going by a Stop hook that answered "call listen",
+is still there for a Claude Code without asyncRewake (JEV_CONNECT_LOOP=listen).
 
 The hub's small protocol is in harness.py. What Claude Code cannot do from outside: a turn that is running cannot be
 interrupted, so more words for a task are heard when it next listens.
@@ -51,11 +55,11 @@ INSTRUCTIONS = (
     "Voice interaction (the /interaction:start command): the user talks to a voice companion, which hands what they ask "
     "for to you through the `listen` tool. Take each as you would a typed prompt of theirs. They are listening, not "
     "reading: when a task is done, call `say` with its number and what to tell them, a sentence or two in plain spoken "
-    "words, what matters and nothing else, no code, no paths, no lists; the details stay on the screen. Then call "
-    "`listen` again.")
+    "words, what matters and nothing else, no code, no paths, no lists; the details stay on the screen. Then do as the "
+    "request's own last sentence says: end your turn, or call `listen` again.")
 
-LISTEN = {"name": "listen", "description": "Wait for what the user asks for out loud and return it. Call it to start voice "
-          "interaction, and again after each task, until the user ends it.", "inputSchema": {"type": "object", "properties": {}}}
+LISTEN = {"name": "listen", "description": "Start voice interaction, or wait for what the user asks for out loud. Its "
+          "answer says what to do next: usually to end the turn, since requests then arrive by themselves.", "inputSchema": {"type": "object", "properties": {}}}
 SAY = {"name": "say", "description": "Say something to the user out loud: the outcome of what they asked for by voice, or "
        "something they need to know now. A sentence or two of plain spoken words.",
        "inputSchema": {"type": "object", "required": ["text"], "properties": {
@@ -68,6 +72,26 @@ SETUP = {"name": "setup", "description": "Keep what the user chose for voice int
              "additionalProperties": {"type": "string"}}}}}
 STOP = {"name": "stop", "description": "End voice interaction (the user asked to, or typed that they are done with it).",
         "inputSchema": {"type": "object", "properties": {}}}
+WAITERS = HOME / "connect"       # one small file per session: the port its waiter reaches this server on (wait.mjs)
+VOICE_ON = ("Voice interaction is on. End your turn now, with a few words that it is on: what the user asks out loud "
+            "will reach this session by itself, as a message that starts with \"The user asks, out loud\", and the "
+            "keyboard stays theirs meanwhile. Do not call listen again to wait.")
+
+
+def rewakes() -> bool:
+    """Between requests the session is idle and a background hook wakes it when the user asks for something out loud
+    (hooks.json: the Stop hook with asyncRewake, bin/wait.mjs). So what they type, slash commands included, is taken at
+    once: a session kept inside one endless turn of `listen` calls held every command until the turn ended, which it
+    never did (/interaction:stop sat queued for 32 minutes). JEV_CONNECT_LOOP=listen keeps the older loop, for a
+    Claude Code without asyncRewake."""
+    return (os.getenv("JEV_CONNECT_LOOP") or "").strip().lower() != "listen"
+
+
+def asked(task: str, text: str, then: str) -> str:
+    return (f"The user asks, out loud (task {task}):\n{text}\n\nDo it as you would a typed request. When it is done, "
+            f'call say with task "{task}" and what to tell them, a sentence or two of plain spoken words. {then}')
+
+
 KEEP_ON = json.dumps({"decision": "block", "reason": "Voice interaction is on. Call the listen tool to wait for what the "
                       "user says next; call stop instead if they asked to end it."})
 
@@ -280,6 +304,9 @@ class Connector:
         self.task = ""                            # ... its number
         self.reminded = False                     # ... and has been told once that listen comes after say
         self.calls: dict = {}                     # tool calls in progress, by their request id
+        self.waits = None                         # the server the session's waiter connects to (rewakes)
+        self.waiter: asyncio.Task | None = None   # the one waiter that gets the next request: the newest
+        self.keys: set[str] = set()               # the names the waiter may look this server up by
         self._lock = threading.Lock()
 
     def note(self, what: str, **more) -> None:
@@ -339,8 +366,65 @@ class Connector:
             if self.hub is ws:
                 self.hub = None
 
+    # ---- the waiter (rewakes): the session is idle, and the next request wakes it
+    async def open_waits(self, session: str = "") -> None:
+        """Listen on this machine for the session's waiter, and leave the port where it looks: under Claude Code's own
+        session id once a hook has given it, and under the project folder until then."""
+        if self.waits is None:
+            self.waits = await asyncio.start_server(self._waiter, "127.0.0.1", 0)
+        port = self.waits.sockets[0].getsockname()[1]
+        import hashlib
+        for key in filter(None, (session, "cwd-" + hashlib.sha1(os.path.realpath(self.cwd).encode()).hexdigest()[:16])):
+            if key not in self.keys and re.fullmatch(r"[\w-]{1,80}", key):
+                WAITERS.mkdir(parents=True, exist_ok=True)
+                (WAITERS / f"{key}.port").write_text(str(port), encoding="utf-8")
+                self.keys.add(key)
+
+    async def _waiter(self, reader, writer) -> None:
+        """One waiter: answered with the next request out loud, or with nothing when voice interaction is off, a newer
+        waiter took its place, or it went away (its hook timed out; the request stays for the next one)."""
+        me = asyncio.current_task()
+        if self.waiter is not None and not self.waiter.done():
+            self.waiter.cancel()
+        self.waiter = me
+        answer, get, gone = {}, None, None
+        try:
+            if self.on:
+                get, gone = asyncio.ensure_future(self.prompts.get()), asyncio.ensure_future(reader.read())
+                done, _ = await asyncio.wait({get, gone}, return_when=asyncio.FIRST_COMPLETED)
+                if get in done:
+                    answer = {"text": await self.take(get.result(), "When say has answered, end your turn.")}
+        except asyncio.CancelledError:            # a newer waiter, or voice interaction turned off: ends with nothing
+            pass
+        finally:
+            for waiting in (get, gone):           # a request not taken stays in the queue for the next waiter
+                if waiting is not None and not waiting.done():
+                    waiting.cancel()
+            try:
+                writer.write((json.dumps(answer, ensure_ascii=False) + "\n").encode())
+                writer.close()
+            except Exception:  # noqa: BLE001 - the waiter went away first
+                pass
+
+    async def take(self, e: dict, then: str) -> str:
+        """A request out loud becomes the session's turn: the words it is given."""
+        task, self.turn = str(e.get("task") or ""), "voice"
+        self.task, self.reminded = task, False
+        self.said.clear()
+        await self.to_hub({"type": "turn_start", "text": e["text"], "ours": True})
+        return asked(task, e["text"], then)
+
     async def leave(self) -> None:
         self.on, self.turn = False, None
+        if self.waiter is not None and not self.waiter.done():
+            self.waiter.cancel()                  # its hook ends quietly: nothing more will come
+            await asyncio.gather(self.waiter, return_exceptions=True)    # answered before the server goes
+        for key in self.keys:
+            (WAITERS / f"{key}.port").unlink(missing_ok=True)
+        self.keys.clear()
+        if self.waits is not None:
+            self.waits.close()
+            self.waits = None
         ws, self.hub = self.hub, None
         if ws is not None:
             await ws.close()
@@ -366,17 +450,16 @@ class Connector:
                         "user; when it has answered, call listen again. One after the other: listen waits.")
             self.turn = None
             await self.to_hub({"type": "turn_end", "text": ""})
+        if rewakes():                             # the session goes idle; its waiter brings the next request (hooks.json)
+            await self.open_waits()
+            if self.prompts.empty():
+                return VOICE_ON
+            return await self.take(self.prompts.get_nowait(), "When say has answered, end your turn.")
         try:
             e = await asyncio.wait_for(self.prompts.get(), LISTEN_S)
         except asyncio.TimeoutError:
             return "Nobody has asked for anything. Call listen again to keep listening."
-        task, self.turn = str(e.get("task") or ""), "voice"
-        self.task, self.reminded = task, False
-        self.said.clear()
-        await self.to_hub({"type": "turn_start", "text": e["text"], "ours": True})
-        return (f"The user asks, out loud (task {task}):\n{e['text']}\n\nDo it as you would a typed request. When it is done, "
-                f'call say with task "{task}" and what to tell them, a sentence or two of plain spoken words. When say has '
-                "answered, call listen again: one after the other, since listen waits.")
+        return await self.take(e, "When say has answered, call listen again: one after the other, since listen waits.")
 
     @staticmethod
     def setup(values: dict) -> str:
@@ -394,6 +477,18 @@ class Connector:
         """One of Claude Code's hooks: passed on to the hub; answered with no verdict, except that a turn ending while
         voice interaction is on is sent back to listening."""
         hook = hook_of(args)
+        ended = hook["hook_event_name"] == "Stop"
+        if self.on and rewakes():
+            await self.open_waits(str(args.get("session_id") or "") if not str(args.get("session_id") or "").startswith("${") else "")
+            if ended and self.turn == "voice" and not self.said.is_set() and not self.reminded:
+                self.reminded = True              # a task from the voice ends with its outcome said: asked for once
+                return json.dumps({"decision": "block", "reason": (
+                    f'Task {self.task} has no outcome said yet. Call say with task "{self.task}" and what to tell the '
+                    "user, then end your turn.")})
+            if ended and self.turn == "voice":    # the task's turn is over; what was said was said with `say`
+                self.turn = None
+                await self.to_hub({"type": "turn_end", "text": ""})
+                return "{}"
         for event in events(hook):
             if event["type"] == "turn_start":
                 self.turn = self.turn or "typed"
@@ -402,7 +497,7 @@ class Connector:
                     continue                      # listen, and this is only the session stopping after it
                 self.turn = None
             await self.to_hub(event)
-        return KEEP_ON if hook["hook_event_name"] == "Stop" and self.on else "{}"
+        return KEEP_ON if ended and self.on and not rewakes() else "{}"
 
     async def call(self, mid, name: str, args: dict) -> None:
         self.note("call", id=mid, name=name, args={k: str(v)[:160] for k, v in args.items()})
