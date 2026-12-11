@@ -21,7 +21,7 @@ import numpy as np
 log = logging.getLogger(__name__)
 NAME = "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
 URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/" + NAME
-MIN_MS = 800                 # shorter clips give unstable embeddings
+MIN_MS = 500                 # shorter clips give unstable embeddings
 WINDOW_MS = 4000             # the last 4 s of a clip are embedded
 
 

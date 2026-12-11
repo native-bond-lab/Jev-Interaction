@@ -220,6 +220,7 @@ class Session:
         self.owner_print = owner_print if embedder is not None else None
         self.meeting = self.owner_print is not None and not self.voiceprint.load(self.owner_print)
         self.meeting_audio = bytearray()
+        self._owner_checked: set[int] = set()    # utterances whose voice over the line was already checked (_stop_for_owner)
         self.wake_wait_ms = 0                    # asleep with a kept print: audio heard since enough voice to wake
         self.other_speaker_active = False
         self.other_speaker_quiet_ms = 0
@@ -657,6 +658,12 @@ class Session:
         u = self.utt
         if self._called_floor_protected():
             return
+        if (u is not None and self.speaking and not self.stopping and self._beside_owner()
+                and self.cfg.beside_stop_ms <= u.over_ms < barge_stop_after_ms()):
+            if not self._someone_else() and u.id not in self._owner_checked:
+                self._owner_checked.add(u.id)
+                self._spawn(self._stop_for_owner(u, self.gen))
+            return
         if u is not None and self.speaking and not self.stopping and u.over_ms >= barge_stop_after_ms():
             if self._someone_else():
                 return
@@ -804,6 +811,33 @@ class Session:
             if u.speech_ms < mark and self.silence_ms >= 300:
                 return
             await asyncio.sleep(0.02)
+
+    def _beside_owner(self) -> bool:
+        """On its owner's machine, with their kept print: whose voice it is can be told in a moment."""
+        return self.cfg.sleep_when_idle and self.voiceprint.owner and self._voice_filter_available()
+
+    async def _stop_for_owner(self, u: Utterance, gen: int) -> None:
+        """Beside its owner, their voice over its line is enough to stop: it does not wait for the words, or for the
+        floor question (a person at the next desk who says "stop" is not telling a story's listener to carry on). The
+        voice is checked against the kept print first, on what there is of it; only a voice that is clearly someone
+        else's leaves the line playing. One check per utterance: after it, the usual ways decide."""
+        try:
+            emb = await asyncio.to_thread(self.embedder.embed, bytes(u.audio))
+        except Exception:  # noqa: BLE001 - a model that fails is no reason to talk over them
+            emb = None
+        if emb is None:                           # too little of the voice yet to tell whose: look again as more comes
+            self._owner_checked.discard(u.id)
+            return
+        who = self.voiceprint.judge(emb, u.level, self.cfg.voice_verdict_ms)
+        self.rec.write("voice", what="over the line", utt=u.id, label=who["label"], sim=who["sim"], over_ms=u.over_ms)
+        if who["label"] == "other":
+            u.who = {**who, "emb": emb}
+            return
+        if self.utt is not u or self.gen != gen or not self.speaking or self.stopping:
+            return
+        self.rec.write("barge_in", over_ms=u.over_ms, gen=self.gen, voice=who["label"])
+        self.stopping = True
+        await self._stop_line()
 
     async def _wait_then_barge(self, u: Utterance, gen: int) -> None:
         try:

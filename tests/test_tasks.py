@@ -1037,3 +1037,42 @@ async def test_the_first_call_on_their_machine_asks_to_hear_them_and_keeps_the_v
     assert again.load(path) and again.owner                                            # the next call knows them at once
     s2, _, _ = scripted_session(embedder=FakeEmbedder(), owner_print=path)
     assert not s2.meeting
+
+
+async def beside_owner_speaking(tmp_path):
+    """A desk session with its owner's kept print (FakeEmbedder voice 1), in the middle of a line."""
+    from jev_interaction.testing import FakeEmbedder, scripted_session
+    from jev_interaction.voiceprint import Voiceprint
+    emb = FakeEmbedder()
+    kept = Voiceprint()
+    for k in range(3):
+        kept.add(-1 - k, emb.embed(b"\x01" * 32000), -20.0)
+    kept.save(tmp_path / "voiceprint.npz")
+    s, events, judge = scripted_session(embedder=emb, owner_print=tmp_path / "voiceprint.npz", sleep_when_idle=True)
+    stops = []
+
+    async def stop_line():
+        stops.append(s.utt.over_ms)
+    s._stop_line = stop_line
+    s.speaking, s.vad.voice = True, True
+    return s, stops
+
+
+async def test_beside_its_owner_their_voice_over_its_line_stops_it_before_any_words(tmp_path):
+    s, stops = await beside_owner_speaking(tmp_path)
+    for _ in range(2):
+        await s.on_audio(b"\x01" * 6400)                                 # 400 ms of their voice: not yet
+    await settle()
+    assert not stops
+    for _ in range(2):
+        await s.on_audio(b"\x01" * 6400)                                 # enough of it to tell whose: stopped, with no
+        await asyncio.sleep(0.03)                                        # words heard and Jev not asked
+    assert stops and stops[0] <= 800 and s.stopping
+
+
+async def test_beside_its_owner_a_colleagues_voice_over_its_line_does_not_stop_it(tmp_path):
+    s, stops = await beside_owner_speaking(tmp_path)
+    for _ in range(5):
+        await s.on_audio(b"\x05" * 6400)                                 # a second of someone else's voice
+    await asyncio.sleep(0.05)
+    assert not stops and not s.stopping
