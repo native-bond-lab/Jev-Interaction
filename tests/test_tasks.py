@@ -884,11 +884,11 @@ async def test_a_result_already_told_stays_in_front_of_the_responder_and_an_unto
     s.tasks[0].news = False                       # told; the second is still news
     s.llm.out = ("It was the first one.",)
 
-    await s.respond("lead")
+    await s.respond("spoke")                      # an answer to them, about something else
 
     visible = "\n".join(str(message) for message in s.llm.seen[-1])
     assert "First result." in visible
-    assert "Second result." not in visible
+    assert "Second result." not in visible and '2 agent "second" has finished' in visible   # the truth, not the result
 
 
 async def test_a_report_heard_to_its_end_is_told_even_when_its_idle_arrives_after_a_newer_reply_began():
@@ -1077,3 +1077,20 @@ async def test_beside_its_owner_a_colleagues_voice_over_its_line_does_not_stop_i
         await s.on_audio(b"\x05" * 6400)                                 # a second of someone else's voice
     await asyncio.sleep(0.05)
     assert not stops and not s.stopping
+
+
+async def test_a_result_that_came_back_while_it_talked_is_what_it_says_into_the_next_quiet():
+    s, events, judge = scripted_session()
+    task = T.Task(1, "agent", "look at the background jobs", started=0.0)
+    task.status, task.result, task.news = T.DONE, "nine sessions, all idle", True
+    s.tasks.append(task)
+    assert "has finished" in s.tasks_line(news=False) and "nine sessions" not in s.tasks_line(news=False)
+    await s.respond("lead", quiet_s=20.0)
+    assert s.last_kind == "task_back"
+
+
+def test_an_even_answer_does_not_hold_back_a_result_they_asked_for():
+    from jev_interaction.decisions import report
+    ask = lambda w, m: {"task_report": {"probabilities": {"still_waiting": w, "moved_on": m}}}
+    assert report.should_report(ask(0.455, 0.545)) and not report.should_report(ask(0.02, 0.98))
+    assert not report.should_report({})

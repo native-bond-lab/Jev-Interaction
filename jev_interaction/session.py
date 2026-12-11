@@ -1733,6 +1733,14 @@ class Session:
     UNPROMPTED = ("lead", "check", "hangup", "settle", "remark")   # lines the agent says into a quiet on its own
 
     async def respond(self, kind: str, quiet_s: float = 0.0, who: str = "", task_ids: set[int] | None = None):
+        if kind in ("lead", "settle") and not self.quiet_mode():
+            # About to speak into a quiet of its own accord with a result they asked for still untold: that result is
+            # what it says. (It told a story while a task finished, then said "that one is still running": the result
+            # had been back for 48 s and was kept from the line until its own report.)
+            back = {t.id for t in self.tasks if t.news and not t.open}
+            if back:
+                self.rec.write("task_report", action="tell", task_ids=sorted(back), into=kind)
+                kind, task_ids = "task_back", back
         self.gen += 1
         gen = self.gen
         self.generating = True

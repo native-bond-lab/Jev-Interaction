@@ -41,6 +41,8 @@ def probabilities(answers: dict) -> dict[str, float]:
 
 
 def should_report(answers: dict) -> bool:
-    """An unavailable or uncertain judge cannot authorize an unsolicited report."""
+    """They asked for this result, so it is told unless Jev is sure they have moved on (REPORT_LINE): an even answer
+    is not a reason to sit on it (0.455 held one back while the user waited). A judge that gave no answer at all
+    authorizes nothing."""
     p = probabilities(answers)
-    return p.get("still_waiting", 0.0) >= REPORT_LINE and p.get("still_waiting", 0.0) > p.get("moved_on", 0.0)
+    return bool(p) and p.get("moved_on", 0.0) < REPORT_LINE
