@@ -24,7 +24,13 @@ class Listen(Decision):
         return not s.speaking and not s.generating and time.monotonic() - s.listen_last >= s.cfg.listen_min_gap_s
 
     def questions(self, s, ctx):
+        if self.facts(s):
+            return {"listen": Q.listen(s.p.short), **Q.listen_facts(s.p.short)}
         return {"listen": Q.listen(s.p.short)}
+
+    @staticmethod
+    def facts(s) -> bool:
+        return s.cfg.listen_facts and s.cfg.judge_provider != "bailian"
 
     def choose(self, s, answers, ctx) -> str | None:
         """Which kind of thing to put in now, "due" or "fits", or None. Nothing is done here: the turn decision weighs
@@ -39,6 +45,10 @@ class Listen(Decision):
             due = 0.0
         if due >= s.cfg.listen_due_min:
             why = "due"
+        elif self.facts(s):                       # where they are in what they are saying, not "would one slip in"
+            fits = Q.listen_sound_p(answers, paused=s.silence_ms > 0)
+            spaced = time.monotonic() - s.listen_last >= s.listen_gap and finished < s.cfg.listen_finished_max
+            why = "fits" if spaced and fits >= s.cfg.listen_sound_min else None
         elif (time.monotonic() - s.listen_last >= s.listen_gap and finished < s.cfg.listen_finished_max
               and self.policy_for(s, ctx).draw(due + fits)):
             why = "fits"

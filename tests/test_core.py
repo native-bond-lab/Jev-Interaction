@@ -1493,3 +1493,29 @@ async def test_words_while_a_reply_is_being_written_go_to_jev_and_only_a_stop_or
         assert any("floor" in names for names, _ in judge.asked)
         assert any(e["type"] == "stop" for e in events) is dropped
         response.cancel()
+
+
+def test_a_listening_sound_follows_where_the_user_is_in_what_they_say():
+    from jev_interaction.judge import questions as Q
+
+    def a(point, asks=0.0):
+        return {"listen_point": {"probabilities": point}, "listen_asks": {"probabilities": {"asks": asks, "tells": 1 - asks}}}
+    assert Q.listen_sound_p(a({"point": 0.8, "flowing": 0.2}), paused=False) == 0.8
+    assert Q.listen_sound_p(a({"searching": 0.9, "flowing": 0.1}), paused=False) == 0.0   # voice still going: no sound
+    assert Q.listen_sound_p(a({"searching": 0.9, "flowing": 0.1}), paused=True) == 0.9
+    assert Q.listen_sound_p(a({"point": 0.9}, asks=0.9), paused=True) < 0.1                # a question waits for an answer
+
+
+def test_the_users_clock_is_told_at_pickup_when_asked_for():
+    from datetime import datetime, timezone
+
+    from jev_interaction import speaking
+    noon = datetime(2026, 11, 10, 17, 5, tzinfo=timezone.utc)
+    assert speaking.user_clock("America/Chicago", noon) == "2026-11-10 Tue 11:05 AM"
+    assert speaking.user_clock("Asia/Shanghai", noon) == "2026-11-11 Wed 1:05 AM"
+    assert speaking.user_clock("", noon) == "" and speaking.user_clock("Not/AZone", noon) == ""
+    assert "time: X on the user's clock" in speaking.data_line("normal", "e", "en", clock="X")
+    s, _, _ = make({})
+    assert "time:" not in s.data_line("pickup")
+    s.cfg.user_clock = "local"
+    assert "on the user's clock" in s.data_line("pickup") and "time:" not in s.data_line("spoke")

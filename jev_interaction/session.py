@@ -1795,7 +1795,11 @@ class Session:
             self.transition = None
         last = self.ledger.last_agent()
         event = speaking.event_text(kind, last=last.text if last else "", quiet_s=quiet_s, listen=listen, who=who)
-        return speaking.data_line(pace, event, self.speak_language, self.tasks_line(news=news, task_ids=task_ids))
+        clock = ""
+        if self.cfg.user_clock and kind != "listen" and (
+                kind == "pickup" or time.monotonic() - getattr(self, "clock_told", 0.0) >= 1800):
+            clock, self.clock_told = speaking.user_clock(self.cfg.user_clock), time.monotonic()
+        return speaking.data_line(pace, event, self.speak_language, self.tasks_line(news=news, task_ids=task_ids), clock)
 
     @property
     def rec(self) -> Recorder:

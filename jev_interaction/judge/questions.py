@@ -150,6 +150,37 @@ def listen(name: str) -> dict:
         "answer_due": "they have asked something or are waiting for a reply: an answer, when they finish"}}
 
 
+def listen_facts(name: str) -> dict:
+    """A listening sound that could be left out, asked as facts about the user's words (as our product asks it): a sound
+    belongs at a point a listener reacts to, and where they have stopped partway through a thought and are looking for
+    how to go on. Asked only "point or middle", a halting sentence was the middle, and a long hesitant talk got a
+    quarter of the sounds it had before. What the sound is stays the responder's."""
+    return {
+        "listen_asks": {"type": "choice", "instructions": "Look only at what the user is saying right now. Is it a question or a "
+                        f"request to {name} that waits for an answer, or are they telling something?", "criteria": {
+                            "asks": f"a question or a request to {name}: it wants an answer when they finish",
+                            "tells": "they are telling something: a story, an account, a feeling, a list"}},
+        "listen_point": {"type": "choice", "instructions": "Where is the user in what they are saying, at this very moment?",
+                         "criteria": {
+                             "point": ("they have just reached a point a listener reacts to: the gist of what they are telling, "
+                                       "something funny, sad, surprising or intimate"),
+                             "searching": ("they have stopped partway through a thought and are looking for how to go on: a "
+                                           "sentence left open, a trailing-off, a pause after a few words; a small sound from "
+                                           "the listener tells them there is no hurry"),
+                             "flowing": ("they are in full flow: the words are coming, and nothing in them waits for a sign "
+                                         "from the listener")}}}
+
+
+def listen_sound_p(answers: dict, paused: bool) -> float:
+    """How sure it is that a listening sound belongs here: a point reached or a thought left hanging, and nothing asked
+    that waits for an answer. A hanging thought counts only while they are quiet: "Um, I think..." is searching while
+    the voice still goes, and a sound there lands on their next words."""
+    def p(q, c):
+        return ((answers.get(q) or {}).get("probabilities") or {}).get(c, 0.0)
+    here = p("listen_point", "point") + (p("listen_point", "searching") if paused else 0.0)
+    return round(min(1.0, here) * (1 - p("listen_asks", "asks")), 4)
+
+
 def who(name: str, cast: dict[str, tuple[str, str]]) -> dict:
     """`cast`: the others who can be put on this line, id -> (name, what they are for)."""
     listed = "; ".join(f"{n} ({task})" for n, task in cast.values())

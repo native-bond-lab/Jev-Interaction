@@ -119,6 +119,12 @@ class Config:
                                        # sleep_after_s with no task either, checks on the user at most once in a quiet,
                                        # and goes to sleep where a call would be hung up
     wake_voice_ms: int = 400           # asleep, this much voice in a row wakes it
+    listen_facts: bool = False         # a listening sound that could be left out: ask where the user is in what they are
+                                       # saying (a point reached / looking for how to go on / in full flow) and whether
+                                       # they ask or tell, as our product does, in place of "would the agent let one slip in"
+    listen_sound_min: float = 0.5      # ... and make one when those facts are this sure it belongs
+    user_clock: str = ""               # the moment on the user's clock, told to the responder when the call is picked up
+                                       # and every half hour after: "local" (this machine's clock), an IANA zone, "" = not told
     floor_facts: bool = False          # both talking: ask what the user's words are (reaction / stop / question / backtalk)
                                        # and let the pace turn the likeliest into the one thing done, as our product does;
                                        # False: the older question that mixes what they do with what the agent does

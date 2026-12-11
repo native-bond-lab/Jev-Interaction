@@ -22,7 +22,7 @@ CONFIG_FIELDS = {"language", "frame_ms", "sample_rate", "paces", "start_pace", "
                  "listen_max_words", "voice_same", "voice_other", "voice_verdict_ms", "voice_enroll_ms", "not_for_me",
                  "far_db", "hold_after_ms", "hold_release_ms", "turn_question", "judge_provider", "finished_min", "sparring_min",
                  "sound_rule", "sound_min", "words_min", "sound_wait_ms", "sleep_after_s", "sleep_when_idle", "wake_voice_ms", "sleep_preroll_ms",
-                 "settle_grace_s", "typing_hold_s", "remark_gap_s", "beside_stop_ms", "floor_facts", "sound_reply_min", "elsewhere_min",
+                 "settle_grace_s", "typing_hold_s", "remark_gap_s", "beside_stop_ms", "floor_facts", "listen_facts", "listen_sound_min", "user_clock", "sound_reply_min", "elsewhere_min",
                  "task_report_after_s", "task_result_chars", "echo_same"}
 PACE_FIELDS = {"name", "description", "max_wait_ms", "yield_p", "leads", "cut_in", "lead_after_s"}
 PROTOCOLS = {"VAD": {"is_voice"}, "Recognizer": {"connect", "send", "segments", "close"}, "Responder": {"lines"},

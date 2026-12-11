@@ -106,7 +106,24 @@ def event_text(kind: str, *, last: str = "", quiet_s: float = 0.0, listen: str =
     return EVENTS[kind].text.format(last=last, quiet_s=quiet_s, who=who)
 
 
-def data_line(pace: str, event: str, language: str, tasks: str = "") -> str:
-    """`tasks`: the background tasks still going and the ones with news not told yet (tasks.line); left out when none."""
+def user_clock(zone: str, now=None) -> str:
+    """The moment on the user's own clock, e.g. "2026-11-10 Tue 12:05 PM": `zone` is "local" (this machine's clock) or
+    an IANA zone; "" for none or one that is not known. Without it a call at lunch was answered with "quiet tonight"
+    and ended on "goodnight", and a dated note ("leaving on the 11th") was read a day off."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    if not zone:
+        return ""
+    try:
+        at = (now or datetime.now().astimezone()).astimezone(None if zone == "local" else ZoneInfo(zone))
+    except (KeyError, ValueError, OSError):
+        return ""
+    return f"{at:%Y-%m-%d %a} {at.hour % 12 or 12}:{at:%M %p}"
+
+
+def data_line(pace: str, event: str, language: str, tasks: str = "", clock: str = "") -> str:
+    """`tasks`: the background tasks still going and the ones with news not told yet (tasks.line); left out when none.
+    `clock`: the moment on the user's clock (user_clock), when it is told."""
     work = f" · tasks: {tasks}" if tasks else ""
-    return f"[pace: {pace} · event: {event}{work} · speak: {LANGUAGES.get(language, language)}]"
+    when = f" · time: {clock} on the user's clock" if clock else ""
+    return f"[pace: {pace} · event: {event}{when}{work} · speak: {LANGUAGES.get(language, language)}]"
