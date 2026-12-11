@@ -50,27 +50,33 @@ class Floor(Decision):
         pace = ctx["pace"] = s.params()
         criteria = Q.floor_criteria(s.p.short, finish=not pace.leads, overrule=pace.cut_in,
                                     aside=pace.leads and not pace.cut_in, jump=True)
-        if s._offer_elsewhere():
+        if s.cfg.judge_provider == "bailian" and s._offer_elsewhere():
             criteria["elsewhere"] = Q.elsewhere(s.p.short)
         ctx["facts"] = s.cfg.floor_facts and s.cfg.judge_provider != "bailian"
         if ctx["facts"]:                          # what their words are; what is done about it is the pace's (fact_action)
             ctx["criteria"] = criteria
-            question = Q.floor_facts(s.p.short)
-            if "elsewhere" in criteria:
-                question["criteria"]["elsewhere"] = criteria["elsewhere"]
-            return {"floor": question}
+            return self.with_addressed(s, {"floor": Q.floor_facts(s.p.short)})
         if s.cfg.judge_provider == "bailian":
             questions = B.floor(criteria)
             ctx["criteria"] = questions["floor"]["criteria"]
             return questions
         ctx["criteria"] = criteria
-        return {"floor": Q.floor(s.p.short, criteria)}
+        return self.with_addressed(s, {"floor": Q.floor(s.p.short, criteria)})
+
+    @staticmethod
+    def with_addressed(s, questions: dict) -> dict:
+        if s._offer_elsewhere():                  # who the words are for rides along, a fact of its own
+            questions["addressed"] = Q.addressed(s.p.short)
+        return questions
 
     def state(self, s, ctx):
         text, m = super().state(s, ctx), ctx["now"]
         heard = m.heard or "(they have started talking over you, but no words have been recognized yet)"
         if ctx.get("facts"):
-            return {"call": text, "agent_line": m.agent_line, "user_words_over_it": heard}
+            state = {"call": text, "agent_line": m.agent_line, "user_words_over_it": heard}
+            if s.voice_reading():
+                state["voice_check"] = s.voice_reading()
+            return state
         return B.floor_state(text, m.agent_line, heard) if s.cfg.judge_provider == "bailian" else text
 
     def allowed(self, s, ctx):
@@ -130,7 +136,7 @@ class Floor(Decision):
             if s.utt is not candidate or ctx.get("gen", s.gen) != s.gen:
                 return
         probs = P(answers, "floor")
-        elsewhere = bool(s._someone_else()) or (s._offer_elsewhere() and probs and max(probs, key=probs.get) == "elsewhere")
+        elsewhere = bool(s._someone_else()) or s.said_elsewhere(answers)
         if ctx.get("early"):                                # on words not closed yet: only a user who needs the floor
             action = None if elsewhere else self.split_stop(s, probs, self.decided(s, answers, probs, ctx), ctx)
             if action == "yield":                           # stops the line now; the rest is decided when the words close

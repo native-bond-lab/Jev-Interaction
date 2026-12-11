@@ -540,6 +540,21 @@ class Session:
         turn.unheard = whole[len(heard):].strip() if whole.startswith(heard) else ""
         turn.text, turn.cut = heard, True
 
+    async def _told_check(self, gen: int, line: str, unmarked: dict[int, tuple[str, str]]) -> None:
+        """The line just said had results in front of it that it did not mark as told: whether it told them is read off
+        the line by Jev. One that was told waits for the line to be heard, like a marked one; a judge that fails leaves
+        it as news, and it comes up again."""
+        for task_id, snapshot in unmarked.items():
+            answers = await self._ask("task_told", task_report.told_question(),
+                                      {"agent_line": line, "task_result": snapshot[1][:self.cfg.task_result_chars]})
+            if self.closed or not task_report.was_told(answers):
+                continue
+            waiting = self.pending_task_reports.get(gen)
+            if waiting is not None:               # still playing: told once it has been heard to its end
+                waiting["snapshots"][task_id] = snapshot
+            else:
+                self._mark_task_news_reported(gen, {task_id: snapshot})
+
     def _mark_task_news_reported(self, gen: int, snapshots: dict[int, tuple[str, str]]) -> None:
         for task_id, snapshot in snapshots.items():
             task = next((t for t in self.tasks if t.id == task_id), None)
@@ -932,8 +947,20 @@ class Session:
 
     # ------------------------------------------------------------------ not said to me (tested knobs, off by default)
     def _offer_elsewhere(self) -> bool:
-        # the call's first words are the caller's; beside them all day, words that break a quiet may be for someone else
-        return (self.cfg.not_for_me or (self.cfg.sleep_when_idle and self.from_beside)) and self.user_turns >= 1
+        # the call's first words are the caller's. Beside them all day it sits in a room: they turn to a colleague, take
+        # a call, and other people talk nearby, in the middle of a conversation as much as out of a quiet
+        return (self.cfg.not_for_me or self.cfg.sleep_when_idle) and self.user_turns >= 1
+
+    def said_elsewhere(self, answers: dict) -> bool:
+        """Jev's answer to who the words are for (questions.addressed): someone else, and sure of it."""
+        from .judge.client import probs
+        return self._offer_elsewhere() and probs(answers, "addressed").get("someone_else", 0.0) >= self.cfg.elsewhere_min
+
+    def voice_reading(self) -> str:
+        """What the voiceprint says of the voice now speaking, for Jev to weigh with the words; "" when it says nothing."""
+        label = (self.utt.who or {}).get("label") if self.utt is not None else None
+        return {"caller": "it matches the user's own voice", "other": "it is not the user's voice: someone else nearby",
+                "unknown": "not enough of it yet to tell whose voice it is"}.get(label, "")
 
     def _far(self) -> bool:
         """This voice is Config.far_db or more under the caller's answered words: someone farther from the phone."""
@@ -1733,14 +1760,6 @@ class Session:
     UNPROMPTED = ("lead", "check", "hangup", "settle", "remark")   # lines the agent says into a quiet on its own
 
     async def respond(self, kind: str, quiet_s: float = 0.0, who: str = "", task_ids: set[int] | None = None):
-        if kind in ("lead", "settle") and not self.quiet_mode():
-            # About to speak into a quiet of its own accord with a result they asked for still untold: that result is
-            # what it says. (It told a story while a task finished, then said "that one is still running": the result
-            # had been back for 48 s and was kept from the line until its own report.)
-            back = {t.id for t in self.tasks if t.news and not t.open}
-            if back:
-                self.rec.write("task_report", action="tell", task_ids=sorted(back), into=kind)
-                kind, task_ids = "task_back", back
         self.gen += 1
         gen = self.gen
         self.generating = True
@@ -1761,12 +1780,13 @@ class Session:
             await self.wake("speak")              # it never talks in its sleep
         news = [t for t in self.tasks if t.news and (task_ids is None or t.id in task_ids)]
         waiting_news = {t.id: (t.status, t.result) for t in news if t.status == T.WAITING}
-        result_ids = {t.id for t in news if t.status != T.RUNNING} if kind == "task_back" else set()
-        # A result already told stays in what the responder reads, so a later question about it can be answered. One
-        # not told yet is kept back until its own report: said in passing, it would be told again as news.
+        # Whoever speaks knows where its work stands: a result that has come back is in front of the responder on every
+        # line, told or not (kept back until its own report, it spoke of a finished task as still running). Having
+        # told one, it marks it with /reported, so it is not brought up again as news.
+        result_ids = {t.id for t in news if t.status != T.RUNNING}
         told_ids = {t.id for t in self.tasks if not t.open and not t.news}
         response_state["reportable"] = result_ids | set(status_news)
-        line = self.data_line(kind, quiet_s, who=who, news=kind == "task_back", task_ids=task_ids)
+        line = self.data_line(kind, quiet_s, who=who, news=True, task_ids=task_ids)
         if self.utt is not None and event.answers_user:
             if self.utt.level is not None:
                 self.caller_levels = (self.caller_levels + [self.utt.level])[-20:]
@@ -1864,9 +1884,14 @@ class Session:
                 await self._say(ACTS_SAID.get(verb, ACTS_SAID["task"]), gen, turn)
             if delivered_text:
                 snapshots = {**waiting_news, **status_news, **response_state["reported"]}
+                # a result that was in front of it and that it did not mark: Jev reads the line for whether it was told
+                unmarked = {t.id: (t.status, t.result) for t in news
+                            if t.id in result_ids and t.id not in snapshots and t.news} if had_spoken_text else {}
+                if unmarked:
+                    self._spawn(self._told_check(gen, turn.text, unmarked))
                 if response_state["played"] and response_state["playback_idle"]:
                     self._mark_task_news_reported(gen, snapshots)
-                elif gen == self.gen and snapshots:
+                elif gen == self.gen and (snapshots or unmarked):
                     self.pending_task_reports[gen] = {
                         "snapshots": snapshots,
                         "played": response_state["played"],

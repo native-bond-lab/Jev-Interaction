@@ -181,6 +181,20 @@ def floor_criteria(name: str, *, finish: bool, overrule: bool, aside: bool, jump
     return c
 
 
+def addressed(name: str) -> dict:
+    """Who the words are for (Config.not_for_me; always asked beside the user all day, where the microphone hears the
+    room). A fact of its own beside the turn and floor questions: decided `someone_else` at Config.elsewhere_min, the
+    words are not answered and not kept. The state says what the voiceprint made of the voice, when there is one."""
+    return {"type": "choice", "instructions": (
+        f"{name} listens through an open microphone in a room where the user also talks with other people and other "
+        f"people talk. Look at the latest words and, if given, `voice_check`. Who are they said to?"), "criteria": {
+        "agent": (f"to {name}, or they may well be: they go on from the conversation with {name}, ask or tell {name} "
+                  "something, or nothing shows they are meant for anyone else"),
+        "someone_else": (f"not to {name}: the words call another person by name (any name that is not {name}'s), talk "
+                         f"with someone about a matter {name} was never part of, belong to another call, or come in "
+                         "another person's voice")}}
+
+
 def elsewhere(name: str) -> str:
     """The "not said to me" choice (Config.not_for_me), offered in the turn and floor questions."""
     return (f"the words are not meant for {name}: the user is talking to someone else in the room (often by name), or it is "

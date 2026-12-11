@@ -163,6 +163,8 @@ class Config:
     voice_enroll_ms: int = 2000        # an answered utterance at least this long teaches the print
 
     # tested knobs, off by default (README: "Tested knobs")
+    elsewhere_min: float = 0.7         # who the words are for (not_for_me; always asked beside the user all day): Jev this
+                                       # sure they are for someone else, and they are neither answered nor kept
     not_for_me: bool = False           # a "not said to me" choice in the turn and floor questions; picked, the words are
                                        # someone else's and are not answered; never offered before the first answer
     far_db: float | None = None        # a voice this many dB under the caller's answered words is someone else's (tested at 10;

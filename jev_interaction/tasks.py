@@ -462,9 +462,6 @@ def line(tasks: list[Task], clock: float, news: bool = True) -> str:
         elif t.news and news:
             came = {DONE: "has come back", EMPTY: "came back with nothing", FAILED: "failed"}.get(t.status, t.status)
             out.append(f"{name} {came}, not told yet")
-        elif t.news:                              # a line about something else: the truth of where it stands, no more
-            out.append(f"{name} has finished; its result is not in front of you yet and you will tell it next, so do "
-                       "not say it is still running and do not guess what it found")
     return "; ".join(out)
 
 

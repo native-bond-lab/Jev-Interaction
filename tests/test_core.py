@@ -204,7 +204,7 @@ async def test_the_last_words_wording_asks_about_the_users_words_both_ways_round
 
 
 async def test_not_said_to_me_is_offered_only_after_the_first_answer_and_drops_the_words():
-    answers = {**TURN, "kind": {"reply": 0.2, "sound": 0.1, "elsewhere": 0.7}}
+    answers = {**TURN, "addressed": {"agent": 0.2, "someone_else": 0.8}}
     s, events, judge = make(answers, {"end_of_turn": SamplePolicy(rng=lambda: 0.1)})
     s.cfg.not_for_me = True
     await s.on_segment(Segment("Turn off the lights."))         # the call's first words: always the caller's

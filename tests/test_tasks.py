@@ -196,7 +196,7 @@ async def test_a_finished_task_waits_until_the_user_changes_context_after_jev_ho
     s.idle_since = time.monotonic() - 2
     await s.tick()
     await settle()
-    assert len(judge.asked) == 2
+    assert len([names for names, _ in judge.asked if "task_report" in names]) == 2
     assert lines(events) == ["It's sunny today.", "The deployment is healthy."]
     assert task.news
     await play_reply(s)
@@ -472,8 +472,8 @@ async def test_a_task_result_arriving_during_user_speech_is_judged_after_the_rep
     assert not lines(events) and s.tasks[0].news and not s.asleep
     s.llm.out = ("It's sunny today.",)
     await s.respond("spoke")
-    assert "has come back" not in s.ledger.turns[-2].data_line
-    assert all("Fixed." not in str(message) for message in s.llm.seen[-1])
+    assert "has come back, not told yet" in s.ledger.turns[-2].data_line   # it knows where its work stands,
+    assert any("Fixed." in str(message) for message in s.llm.seen[-1])     # and chose to answer what was asked
     await play_reply(s)
     await idle(s, ago=2.0)
     await s.tick()
@@ -482,18 +482,20 @@ async def test_a_task_result_arriving_during_user_speech_is_judged_after_the_rep
     assert lines(events) == ["It's sunny today."] and s.tasks[0].news
 
 
-async def test_an_unrelated_reply_does_not_clear_a_task_result_the_user_has_not_heard():
+async def test_a_result_told_along_with_an_answer_is_told_once_it_was_heard():
     s, events, _, ex = make()
     await s.start_task("agent", "fix the login test")
     await settle()
     ex.finish(1, "Fixed.")
     await settle()
     await s.on_segment(Segment("How is the weather?"))
-    s.llm.out = ("It's sunny today.", "/reported 1")
+    s.llm.out = ("It's sunny today. And the login test is fixed.", "/reported 1")
     await s.respond("spoke")
-    assert lines(events) == ["It's sunny today."]
-    assert all("Fixed." not in str(message) for message in s.llm.seen[-1])
-    assert s.tasks[0].news
+    assert lines(events) == ["It's sunny today. And the login test is fixed."]
+    assert any("Fixed." in str(message) for message in s.llm.seen[-1])
+    assert s.tasks[0].news                        # not until they have heard it
+    await play_reply(s)
+    assert not s.tasks[0].news
 
 
 async def test_a_task_report_only_receives_the_result_jev_approved_for_that_reply():
@@ -748,10 +750,9 @@ async def test_one_question_and_its_answer_or_a_user_at_the_keyboard_ends_withou
 async def test_words_that_break_the_quiet_beside_them_may_be_for_someone_else_and_then_nothing_is_said():
     s, events, judge = scripted_session(sleep_when_idle=True)
     s.user_turns = 3
-    assert not s._offer_elsewhere()                                      # in a conversation the words are for it
+    assert s._offer_elsewhere()                   # it sits in a room: asked in a conversation as out of a quiet
     s.asleep = True
     await s.wake("voice")
-    assert s._offer_elsewhere()
     s._open_utterance()
     s.utt.segments.append((time.monotonic(), "Dinner is ready, come down."))
     await s._not_for_me("jev")
@@ -873,7 +874,7 @@ async def test_words_like_a_status_question_are_the_models_to_answer_once_nothin
     assert T.status_answer("帮我查一下部署的状态", s.tasks, "zh") is None
 
 
-async def test_a_result_already_told_stays_in_front_of_the_responder_and_an_untold_one_does_not():
+async def test_results_told_and_untold_are_both_in_front_of_the_responder():
     s, _, _, ex = make()
     await s.start_task("agent", "first")
     await s.start_task("agent", "second")
@@ -888,7 +889,7 @@ async def test_a_result_already_told_stays_in_front_of_the_responder_and_an_unto
 
     visible = "\n".join(str(message) for message in s.llm.seen[-1])
     assert "First result." in visible
-    assert "Second result." not in visible and '2 agent "second" has finished' in visible   # the truth, not the result
+    assert "Second result." in visible and '2 agent "second" has come back, not told yet' in visible   # where it stands
 
 
 async def test_a_report_heard_to_its_end_is_told_even_when_its_idle_arrives_after_a_newer_reply_began():
@@ -1079,14 +1080,33 @@ async def test_beside_its_owner_a_colleagues_voice_over_its_line_does_not_stop_i
     assert not stops and not s.stopping
 
 
-async def test_a_result_that_came_back_while_it_talked_is_what_it_says_into_the_next_quiet():
-    s, events, judge = scripted_session()
-    task = T.Task(1, "agent", "look at the background jobs", started=0.0)
-    task.status, task.result, task.news = T.DONE, "nine sessions, all idle", True
-    s.tasks.append(task)
-    assert "has finished" in s.tasks_line(news=False) and "nine sessions" not in s.tasks_line(news=False)
-    await s.respond("lead", quiet_s=20.0)
-    assert s.last_kind == "task_back"
+async def test_whoever_speaks_sees_where_its_work_stands_and_can_mark_a_result_told_on_any_line():
+    s, _, _, ex = make()
+    await s.start_task("agent", "look at the background jobs")
+    await settle()
+    ex.finish(1, "Nine sessions, all idle.")
+    await settle()
+    s.llm.out = ("That is the story. And the check is back: nine sessions, all idle.", "/reported 1")
+    await s.respond("lead", quiet_s=20.0)         # speaking into a quiet of its own accord, the result in front of it
+    visible = "\n".join(str(message) for message in s.llm.seen[-1])
+    assert "Nine sessions, all idle." in visible and "has come back, not told yet" in visible
+    await play_reply(s)
+    assert not s.tasks[0].news                    # told in its own words, marked, and not brought up again
+
+
+async def test_a_result_told_without_being_marked_is_recognized_from_the_line_and_one_only_mentioned_is_not():
+    for told, news in ((0.95, False), (0.1, True)):
+        s, _, judge, ex = make({"told": {"told": told, "not_told": 1 - told}})
+        await s.start_task("agent", "look at the background jobs")
+        await settle()
+        ex.finish(1, "Nine sessions, all idle.")
+        await settle()
+        s.llm.out = ("The check is back: nine sessions, all idle.",) if not news else ("Here is a story.",)
+        await s.respond("lead", quiet_s=20.0)
+        await play_reply(s)
+        await settle()
+        assert any(names == {"told"} for names, _ in judge.asked)
+        assert s.tasks[0].news is news
 
 
 def test_an_even_answer_does_not_hold_back_a_result_they_asked_for():

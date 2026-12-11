@@ -121,9 +121,8 @@ class Turn(Decision):
             qs.update(HANDOVER.questions(s, ctx))
         if s.cfg.judge_provider != "bailian" and Q.only_a_sound(s.utt.text):   # a reply, a hesitation, or nothing to it
             qs["sound"] = Q.sound(s.p.short)
-        if s._offer_elsewhere():                                    # the only reader of `kind` is the "not said to me" choice
-            qs["kind"] = Q.kind(s.p.short)
-            qs["kind"]["criteria"]["elsewhere"] = Q.elsewhere(s.p.short)
+        if s._offer_elsewhere():                                    # who the words are for, a fact of its own
+            qs["addressed"] = Q.addressed(s.p.short)
         # "stop talking and leave me alone" read from what they said, beside the rest: no extra request, no extra wait
         if s.quiet_hint:
             if s.cfg.judge_provider == "bailian":
@@ -138,6 +137,8 @@ class Turn(Decision):
         state["user_earlier_lines"] = B.earlier_user_lines(s.ledger, s.cfg.judge_turns)
         if ctx.get("may_cut"):                                      # the cut-in fact points at a field of its own
             state = CUT_IN.pointed(state, s)
+        if s.voice_reading():
+            state["voice_check"] = s.voice_reading()
         return state
 
     @staticmethod
@@ -148,8 +149,7 @@ class Turn(Decision):
         return s.utt is not None and s.utt.id == ctx["utt_id"]      # still the same utterance
 
     async def apply(self, s, answers, ctx):
-        kind = P(answers, "kind")
-        if s._someone_else() or (s._offer_elsewhere() and kind and max(kind, key=kind.get) == "elsewhere"):
+        if s._someone_else() or s.said_elsewhere(answers):
             await s._not_for_me(s._someone_else() or "jev")
             return
         await s._update_pace(Q.pace_probs(answers, [p.name for p in s.cfg.paces], s.cfg.start_pace))
