@@ -168,6 +168,7 @@ class Floor(Decision):
         elif action == "finish_first":
             if s.utt is not None:
                 s.utt.over_ms = s.utt.over_ask_at = 0
+            s.finishing = s.gen                             # ... and no more of this reply is written (Session.respond)
             await s.send(type="finish_line", gen=s.gen)     # the queued lines are dropped; their turn comes after
         elif action == "yield":
             await s._stop_line()                            # the utterance goes on and is answered when it ends

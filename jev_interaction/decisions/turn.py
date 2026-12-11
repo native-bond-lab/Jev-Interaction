@@ -241,7 +241,10 @@ class Turn(Decision):
         are answered after Config.sound_wait_ms of quiet. "or": when either does. Read again on every tick: a reading
         comes with each frame of the pause."""
         p, line = s.sound_p(), s.cfg.sound_line()
-        words, sound = bool(j and j["go"]), p is not None and p >= line
+        if p is None:                             # no reading of this pause (the model is loading, slow or failing):
+            return bool(j and j["go"])            # the words decide. Taken for "not finished", every turn waited
+                                                  # Config.sound_wait_ms, as our product once did for a day
+        words, sound = bool(j and j["go"]), p >= line
         if s.cfg.sound_rule == "or":
             go, by = words or sound, ("words" if words else "sound")
         else:

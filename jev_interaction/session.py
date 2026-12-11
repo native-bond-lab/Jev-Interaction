@@ -521,7 +521,8 @@ class Session:
             if self.speaking:
                 # Even the client's own "playing" gets a deadline: a player that reports playing and then wedges must not
                 # hold the call for minutes.
-                self.speaking_until = time.monotonic() + 20.0
+                self.speaking_until = max(self.speaking_until, time.monotonic() + 20.0)   # never sooner than the
+                                                  # lines already sent need: a long reply was called over while it played
             if not self.speaking:
                 self.ledger.agent_ended(but=self.replies.get(self.gen) if self.generating else None)
             if not self.speaking and not self.generating:
@@ -699,7 +700,9 @@ class Session:
                 self._owner_checked.add(u.id)
                 self._spawn(self._stop_for_owner(u, self.gen))
             return
-        if u is not None and self.speaking and not self.stopping and u.over_ms >= barge_stop_after_ms():
+        if (u is not None and self.speaking and not self.stopping and u.over_ms >= barge_stop_after_ms()
+                and not self.cfg.floor_facts):    # asked as facts (as our product does), no clock stops the line: Jev's
+                                                  # answer about their words does
             if self._someone_else():
                 return
             if (self._voice_filter_available()
@@ -938,6 +941,8 @@ class Session:
                              over=self.speaking and not self._response_waiting_for_playback())
         self.judged = None
         self.silence_ms = 0
+        if self.sound is not None:                # the sound model reads this utterance, not the turn before it, a long
+            del self.audio_tail[:-(self.cfg.sample_rate * 2 * 300 // 1000)]   # silence or the agent's own voice
         self.quiet_at_open = getattr(self, "quiet_at_open_hint", False)   # silent under an order: they are back
 
     # ------------------------------------------------------------------ pace
@@ -1920,6 +1925,9 @@ class Session:
                         if not speaking.has_voice(text):  # a tag with no word or sound beside it cannot be voiced: not said
                             self.rec.write("unvoiced", gen=gen, text=text)
                             continue
+                        if getattr(self, "finishing", None) == gen:
+                            break                         # asked to finish the sentence it was on and then answer: the
+                                                          # rest of this reply is not said (it used to talk on through it)
                         line_id = uuid.uuid4().hex
                         self.lines[line_id] = text
                         turn.text = (turn.text + "\n" + text).strip()
@@ -2040,7 +2048,7 @@ class Session:
 
     def _maybe_backchannel(self) -> None:
         """Let one brief reaction in after two continuous seconds of voice, no more often than every five seconds."""
-        if (self.voice_run_ms < 2000 or self.speaking or self.generating or self.asleep or self.backchannel_busy
+        if (self.cfg.listen_facts or self.voice_run_ms < 2000 or self.speaking or self.generating or self.asleep or self.backchannel_busy
                 or self._someone_else() or (self.embedder is not None and self.utt and self.utt.who is None)
                 or self.backchannel_cooldown_ms > 0):
             return
