@@ -14,6 +14,8 @@ agent's short name.
 """
 from __future__ import annotations
 
+import re
+
 # what a real "no" is: about what the user wants to happen, never about tone or swearing
 REAL_NO = ("they want what is happening to end: they tell the agent to stop, quit or leave them alone, or say they do not "
            "want this; anger, swearing, arguing, refusing a request or venting are the user still in the conversation")
@@ -183,6 +185,31 @@ def elsewhere(name: str) -> str:
     """The "not said to me" choice (Config.not_for_me), offered in the turn and floor questions."""
     return (f"the words are not meant for {name}: the user is talking to someone else in the room (often by name), or it is "
             f"another voice in the background; {name} carries on as if nothing was said to them")
+
+
+FILLERS = re.compile(r"(?:ah+|a+h|oh+|uh+|um+|mm+|hm+|mhm|ha+|he+|yeah|嗯|啊|哦|噢|唔|呃|哈|呀|嘿)", re.I)
+
+
+def only_a_sound(text: str) -> bool:
+    """The recognizer put letters to it and none of them are words ("Mm-hmm.", "嗯", "Um...", "Haha.")."""
+    letters = re.sub(r"[\W_]+", "", (text or "").lower())
+    return bool(letters) and not FILLERS.sub("", letters)
+
+
+def sound(name: str) -> dict:
+    """The user's utterance is only a sound (`only_a_sound`), asked with the turn questions, as our product does: a
+    filler goes to Jev, not to a rule or a clock. `done` does not tell a reply from a hesitation (on moments cut from a
+    real call it gave "Um..." after a question 0.59-0.70 and "Mm-hmm." after one 0.69-0.79); this fact gave the replies
+    reply 0.62-0.94 and the hesitations starting 0.65-0.94. The agent takes the sound up when `reply` reaches
+    Config.sound_reply_min, and otherwise goes on listening."""
+    return {"type": "choice", "instructions": (
+        f"The user has made only a short sound, no words. Coming right after {name}'s last line, what is it?"),
+        "criteria": {
+            "reply": (f"their reply to {name}: it answers, agrees, reacts or shows a feeling about what {name} just said, "
+                      f"and now they wait for {name}"),
+            "starting": ("the start of something they are about to say: a hesitation or a thinking sound (um, uh, a "
+                         "drawn-out mm), and they will go on"),
+            "passing": f"not meant for {name}: a cough, a sigh to themselves, a sound at something else on their end"}}
 
 
 FLOOR_FACTS = ("reaction", "stop", "question", "backtalk")

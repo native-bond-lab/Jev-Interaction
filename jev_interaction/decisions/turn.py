@@ -119,6 +119,8 @@ class Turn(Decision):
             qs.update(CUT_IN.questions(s, ctx))
         if HANDOVER.ready(s, ctx):
             qs.update(HANDOVER.questions(s, ctx))
+        if s.cfg.judge_provider != "bailian" and Q.only_a_sound(s.utt.text):   # a reply, a hesitation, or nothing to it
+            qs["sound"] = Q.sound(s.p.short)
         if s._offer_elsewhere():                                    # the only reader of `kind` is the "not said to me" choice
             qs["kind"] = Q.kind(s.p.short)
             qs["kind"]["criteria"]["elsewhere"] = Q.elsewhere(s.p.short)
@@ -163,6 +165,9 @@ class Turn(Decision):
         s.quiet_hint = False
         # a failed judge: p(finished) 0, so the turn is answered at the pace's longest wait
         finished = Q.finished(answers)
+        reply = P(answers, "sound").get("reply")
+        if reply is not None:                                       # only a sound: `done` cannot tell "mm-hmm" from "um..."
+            finished = 1.0 if reply >= s.cfg.sound_reply_min else 0.0
         if quiet:                                                   # an order to be quiet is complete by definition:
             go = True                                               # answer it now, not at the pace's longest wait
         elif s.sound_ready() and s.cfg.sound_rule == "and":         # the words' own line; the sound must agree too (on_tick)

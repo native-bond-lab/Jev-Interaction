@@ -152,6 +152,8 @@ class Config:
                                        # other). eot-bench v1.0 at 2% cut-offs with "and": en 0.40, zh 0.82
     words_min: float = 0.8             # the words' line while the sound has a say (eot-bench: en 0.81, zh 0.91); words alone go
                                        # by the end_of_turn policy
+    sound_reply_min: float = 0.5       # an utterance that is only a sound ("mm-hmm", "um..."): Jev this sure it is their reply
+                                       # and the agent takes it up; less, and it goes on listening
     sound_wait_ms: int = 2000          # words judged finished and the sound still says no: answered anyway after this much quiet
 
     # the caller's voiceprint (voiceprint.py), used when the session has an embedder (pip install "jev-interaction[voiceprint]")

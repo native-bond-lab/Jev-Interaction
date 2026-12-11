@@ -1423,3 +1423,21 @@ async def test_asked_as_a_fact_a_call_for_attention_over_a_story_is_answered_and
     state = [st for names, st in judge.asked if "floor" in names][-1]
     assert isinstance(state, dict) and state["user_words_over_it"] == "喂喂喂，你好。"   # the words, in their own field
     assert any(e.get("what") == "floor" and e.get("action") == "aside" for e in events)
+
+
+def test_what_is_only_a_sound_and_what_has_words():
+    from jev_interaction.judge.questions import only_a_sound
+    assert all(only_a_sound(t) for t in ("Mm-hmm.", "嗯。", "Um...", "Haha.", "呃……"))
+    assert not any(only_a_sound(t) for t in ("OK。", "嗯，好的。", "Stop.", "", "..."))
+
+
+async def test_only_a_sound_is_taken_up_when_it_is_their_reply_and_waited_out_when_they_are_starting():
+    for sound, go in (({"reply": 0.9, "starting": 0.1}, True), ({"reply": 0.1, "starting": 0.9}, False)):
+        s, events, judge = scripted_session({"done": {"finished": 0.65, "continuing": 0.35}, "sound": sound})
+        s.vad.voice = True
+        await s.on_audio(b"\x00" * 6400)
+        await s.on_segment(Segment("嗯。"))
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert any("sound" in names for names, _ in judge.asked)
+        assert s.judged["go"] is go and s.judged["finished"] == (1.0 if go else 0.0)
