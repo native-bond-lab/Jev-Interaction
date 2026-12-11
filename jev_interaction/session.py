@@ -1727,12 +1727,15 @@ class Session:
         """A frame while asleep: kept for a moment, and listened to only for a voice. Enough of it in a row wakes the
         session, which then hears the kept audio as if it had been awake, so the first words are not lost."""
         self.preroll += pcm
-        del self.preroll[:-(self.cfg.sample_rate * 2 * self.cfg.sleep_preroll_ms // 1000)]
-        voiced, heard = self._voice(pcm)
+        keep_ms = max(self.cfg.sleep_preroll_ms, 2 * self.WAKE_VOICE_CHECK_MS + 400 if self.wake_wait_ms else 0)
+        del self.preroll[:-(self.cfg.sample_rate * 2 * keep_ms // 1000)]      # while whose voice it is is being told, enough
+        voiced, heard = self._voice(pcm)                                      # of it is kept for the second look
         if self.wake_wait_ms:                     # enough voice already: hearing a little more of it, to know whose
+            before = self.wake_wait_ms
             self.wake_wait_ms += len(pcm) * 1000 // (self.cfg.sample_rate * 2)
-            if self.wake_wait_ms < self.WAKE_VOICE_CHECK_MS:
-                return
+            check = self.WAKE_VOICE_CHECK_MS
+            if not (before < check <= self.wake_wait_ms or before < 2 * check <= self.wake_wait_ms):
+                return                            # looked at once at one second of it, and once more at two
         else:
             self.wake_ms = self.wake_ms + heard if voiced else 0
             if self.wake_ms < self.cfg.wake_voice_ms:
@@ -1742,16 +1745,21 @@ class Session:
                 return
         held, frame = bytes(self.preroll), self.cfg.sample_rate * 2 * self.cfg.frame_ms // 1000
         if self.wake_wait_ms:
-            self.wake_wait_ms = 0
-            clip = held[-(self.cfg.sample_rate * 2 * self.WAKE_VOICE_CHECK_MS // 1000):]
+            again = self.wake_wait_ms >= 2 * self.WAKE_VOICE_CHECK_MS      # the second look, on twice as much of it
+            clip = held[-(self.cfg.sample_rate * 2 * self.WAKE_VOICE_CHECK_MS * (2 if again else 1) // 1000):]
             try:
                 emb = await asyncio.to_thread(self.embedder.embed, clip)
             except Exception:  # noqa: BLE001 - a model that fails is no reason to stay deaf
                 emb = None
             who = self.voiceprint.judge(emb, None, self.cfg.voice_verdict_ms)
-            self.rec.write("voice", what="wake check", label=who["label"], sim=who["sim"])
-            if who["label"] == "other":           # someone else in the room: it stays as it was, and says nothing
-                self.wake_ms = 0
+            self.rec.write("voice", what="wake check", label=who["label"], sim=who["sim"], again=again)
+            if emb is not None and who["label"] == "unknown" and not again:
+                return                            # could be them, could be someone who sounds a little like them (a
+                                                  # colleague woke it twenty times in half an hour, and was answered
+                                                  # once): another second is heard before deciding
+            self.wake_wait_ms = 0
+            if who["label"] == "other" or (emb is not None and who["label"] == "unknown"):
+                self.wake_ms = 0                  # not their voice, or still not clearly theirs: it stays as it was
                 return
         self.preroll.clear()
         await self.wake("voice")

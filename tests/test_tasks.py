@@ -1001,6 +1001,36 @@ async def test_with_their_kept_print_a_colleagues_voice_does_not_wake_it_and_the
     assert not s.asleep and {"type": "wake", "why": "voice"} in events
 
 
+async def test_a_voice_that_only_sounds_a_little_like_theirs_gets_a_second_look_and_does_not_wake_it(tmp_path):
+    import numpy as np
+
+    from jev_interaction.voiceprint import Voiceprint
+
+    class Alike:                                                         # every clip: halfway between theirs and not
+        ready, same, other = True, 0.5, 0.3
+
+        def warm(self): ...
+
+        def embed(self, pcm):
+            v = np.zeros(8, dtype=np.float32)
+            v[0], v[1] = (1.0, 0.0) if pcm[0] == 1 else (0.4, 0.9)       # cosine with theirs about 0.41: unknown
+            return v / np.linalg.norm(v)
+    kept = Voiceprint(same=0.5, other=0.3)
+    for k in range(3):
+        kept.add(-1 - k, Alike().embed(b"\x01" * 32000), -20.0)
+    kept.save(tmp_path / "voiceprint.npz")
+    s, events, judge, ex, heard = await asleep_with_a_task()
+    s.embedder = Alike()
+    s.voiceprint = Voiceprint(same=0.5, other=0.3)
+    assert s.voiceprint.load(tmp_path / "voiceprint.npz")
+    s.vad.voice = True
+    for _ in range(15):                                                  # three seconds of a colleague who sounds alike
+        await s.on_audio(b"\x05" * 6400)
+    checks = [r for r in s.rec.rows if r.get("what") == "wake check"] if hasattr(s.rec, "rows") else None
+    assert s.asleep and not any(e.get("type") == "wake" for e in events)
+    assert checks is None or [c["again"] for c in checks][:2] == [False, True]
+
+
 def test_a_kept_print_is_not_pushed_out_or_taught_by_what_a_call_hears(tmp_path):
     import numpy as np
 
