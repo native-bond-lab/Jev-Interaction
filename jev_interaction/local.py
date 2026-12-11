@@ -5,10 +5,9 @@ opens the call on the server's own socket as a page would (docs/protocol.md), se
 plays each line through the speakers as it is synthesized, and tells the server what was playing when it is told to
 stop. It runs inside the call server (JEV_LOCAL_AUDIO=1) and needs `pip install "jev-interaction[local]"` (miniaudio).
 
-What a page has and this has not: echo cancellation. With speakers on, the microphone hears the agent's own voice. The
-engine raises its bar for a voice while a line plays and drops recognized words that are the agent's own, and the
-microphone stays open throughout: closing it (as JEV_LOCAL_ECHO=mute once did) made an interruption impossible to hear
-and, with a long line queued, left the call deaf until the line ended. Headphones make the echo moot.
+The local path feeds the rendered speaker audio to WebRTC AEC3 as a reference and sends the cleaned microphone signal
+to the recognizer. The microphone remains open while the agent speaks, so a user can still interrupt; headphones also
+avoid acoustic echo altogether.
 
 The devices are the computer's defaults; JEV_LOCAL_MIC and JEV_LOCAL_SPEAKER name others (a part of the name is enough).
 """
@@ -74,10 +73,11 @@ def device(kind: str, name: str | None):
 class Speaker:
     """What the speakers are given: a buffer the audio thread drains, silence when it is empty."""
 
-    def __init__(self):
+    def __init__(self, reference=None):
         self.buf = bytearray()
         self.lock = threading.Lock()
         self.played = 0                           # bytes of the current line that have gone out
+        self.reference = reference
 
     def feed(self, pcm: bytes) -> None:
         with self.lock:
@@ -100,7 +100,10 @@ class Speaker:
                 out = bytes(self.buf[:want])
                 del self.buf[:want]
             self.played += len(out)
-            frames = yield out + b"\x00" * (want - len(out))
+            rendered = out + b"\x00" * (want - len(out))
+            if self.reference is not None:
+                self.reference.feed(rendered)
+            frames = yield rendered
 
 
 def _louder(pcm: bytes, target: float, max_gain: float) -> bytes:
@@ -125,6 +128,53 @@ def _louder(pcm: bytes, target: float, max_gain: float) -> bytes:
     return samples.tobytes()
 
 
+class _ChunkSource:
+    """A decoder source that returns the first available network chunk without waiting to fill its read request."""
+
+    def __init__(self, pieces: queue.Queue, status: dict, timeout: float):
+        self.pieces, self.status, self.timeout = pieces, status, timeout
+        self.kept, self.ended = b"", False
+        self.ffi_handle = None
+        self.error_in_readcallback = None
+
+    def read(self, n: int) -> bytes:
+        if n <= 0 or (self.ended and not self.kept):
+            return b""
+        if not self.kept:
+            try:
+                piece = self.pieces.get(timeout=self.timeout)
+            except queue.Empty:
+                self.status["error"] = "timed out waiting for the next audio chunk"
+                self.ended = True
+                self.pieces.put_nowait(None)
+                return b""
+            if piece is None:
+                self.ended = True
+                return b""
+            self.kept += piece
+        while not self.ended:
+            try:
+                piece = self.pieces.get_nowait()
+            except queue.Empty:
+                break
+            if piece is None:
+                self.ended = True
+                break
+            self.kept += piece
+        out, self.kept = self.kept[:n], self.kept[n:]
+        return out
+
+    def close(self) -> None:
+        self.ended = True
+
+
+def _streamable_source(miniaudio, pieces: queue.Queue, status: dict, timeout: float):
+    class Source(_ChunkSource, miniaudio.StreamableSource):
+        pass
+
+    return Source(pieces, status, timeout)
+
+
 class LocalCall:
     def __init__(self, port: int, profile: str | None = None, language: str | None = None, recorder=None):
         self.port = port
@@ -139,12 +189,16 @@ class LocalCall:
         self.traced = 0.0
         self.profile, self.language = (profile, language or "en") if profile else profile_for(language)
         self.mute = False                         # kept for callers that set it; nothing closes the microphone now
-        self.speaker = Speaker()
+        from .echo import PlaybackReference
+        self.echo_reference = PlaybackReference()
+        self.speaker = Speaker(self.echo_reference)
         self.lines: asyncio.Queue = asyncio.Queue()       # lines waiting to be played, in order
         self.gen: int | None = None
         self.current: dict | None = None          # the line playing: {gen, text, done, bytes}
         self.heard: list[str] = []                # the lines of this reply that played to their end
         self.playing = False
+        self.playback_gen: int | None = None
+        self.incomplete_gen: int | None = None
         self.ws = None
 
     # ---- lines out
@@ -152,28 +206,6 @@ class LocalCall:
         """One line at a time: fetched as it is synthesized, decoded as it arrives, played as it is decoded."""
         import miniaudio
 
-        class Source(miniaudio.StreamableSource):
-            """The line's encoded audio: a decoder waits only a bounded time for another piece."""
-
-            def __init__(self, pieces: queue.Queue, status: dict):
-                self.pieces, self.status = pieces, status
-                self.kept, self.ended = b"", False
-
-            def read(self, n: int) -> bytes:
-                while len(self.kept) < n and not self.ended:
-                    try:
-                        piece = self.pieces.get(timeout=LocalCall.NEXT_CHUNK_TIMEOUT_S)
-                    except queue.Empty:
-                        self.status["error"] = "timed out waiting for the next audio chunk"
-                        self.pieces.put_nowait(None)
-                        self.ended = True
-                        break
-                    if piece is None:
-                        self.ended = True
-                        break
-                    self.kept += piece
-                out, self.kept = self.kept[:n], self.kept[n:]
-                return out
         while True:
             line = await self.lines.get()
             mine = self.current = {**line, "done": False}
@@ -189,7 +221,10 @@ class LocalCall:
                 status = {"done": False, "error": ""}
                 chunks: queue.Queue = queue.Queue()
                 kind: queue.Queue = queue.Queue(maxsize=1)
-                source = Source(chunks, status)
+                mine["chunks"] = chunks
+                attempt_idle_budget = self.LINE_IDLE_BUDGET_S / self.PLAY_ATTEMPTS
+                source = _streamable_source(
+                    miniaudio, chunks, status, min(self.NEXT_CHUNK_TIMEOUT_S, attempt_idle_budget))
 
                 def decode(mine=mine, status=status, source=source, told=kind, attempt=attempt):
                     try:
@@ -213,20 +248,38 @@ class LocalCall:
 
                 threading.Thread(target=decode, daemon=True).start()
 
-                async def fetch(mine=mine, line=line, kind=kind, chunks=chunks, attempt=attempt):
+                async def fetch(mine=mine, line=line, kind=kind, chunks=chunks, attempt=attempt,
+                                attempt_idle_budget=attempt_idle_budget, status=status):
+                    remaining_idle = attempt_idle_budget
                     try:
+                        started = time.monotonic()
                         async with http.stream("GET", f"http://127.0.0.1:{self.port}{line['audio']}",
-                                               timeout=min(self.NEXT_CHUNK_TIMEOUT_S, self.RETRY_IDLE_TIMEOUT_S)) as r:
+                                               timeout=min(self.NEXT_CHUNK_TIMEOUT_S, remaining_idle)) as r:
+                            setup_wait = time.monotonic() - started
+                            remaining_idle = max(0.0, remaining_idle - setup_wait)
                             kind.put(r.headers.get("content-type", "audio/mpeg"))
                             pieces = r.aiter_bytes().__aiter__()
                             while True:
+                                if remaining_idle <= 0:
+                                    raise asyncio.TimeoutError("TTS idle budget exhausted")
+                                started = time.monotonic()
                                 try:
-                                    piece = await asyncio.wait_for(pieces.__anext__(), self.RETRY_IDLE_TIMEOUT_S)
+                                    piece = await asyncio.wait_for(
+                                        pieces.__anext__(), min(self.NEXT_CHUNK_TIMEOUT_S, remaining_idle))
                                 except StopAsyncIteration:
                                     break
+                                except asyncio.TimeoutError:
+                                    raise
+                                else:
+                                    waited = time.monotonic() - started
+                                    remaining_idle = max(0.0, remaining_idle - waited)
+                                    started = time.monotonic()
                                 if self.current is not mine or mine.get("attempt") != attempt:
                                     return
                                 chunks.put(piece)
+                    except asyncio.TimeoutError:
+                        status["error"] = "timed out waiting for TTS audio"
+                        raise
                     finally:
                         if kind.empty():
                             kind.put("audio/mpeg")
@@ -234,10 +287,17 @@ class LocalCall:
 
                 try:
                     mine["fetching"] = True
+                    fetch_task = asyncio.create_task(fetch())
+                    mine["fetch_task"] = fetch_task
                     try:
-                        await fetch()
+                        await fetch_task
+                    except asyncio.CancelledError:
+                        if mine.get("cancelled") or self.current is not mine:
+                            break
+                        raise
                     finally:
                         mine["fetching"] = False
+                        mine.pop("fetch_task", None)
                     if self.current is not mine:
                         break
                     heard = await self._wait_for_playback(mine, status)
@@ -248,14 +308,22 @@ class LocalCall:
                     raise
                 except Exception as exc:  # noqa: BLE001 - a broken or stalled stream gets one bounded retry
                     last_error = f"{type(exc).__name__}: {str(exc)[:120]}"
+                if mine.get("cancelled") or self.current is not mine:
+                    break
                 self.rec.write("tts_playback", what="attempt failed", attempt=attempt, error=last_error)
                 if attempt < self.PLAY_ATTEMPTS:
                     continue
                 break
             if self.current is mine and heard:
+                if line.get("gen") is not None and (not self.playing or self.playback_gen != line["gen"]):
+                    self.playing, self.playback_gen = True, line["gen"]
+                    await self._send_ws(json.dumps({"type": "playback", "state": "playing", "gen": self.playback_gen}))
+                    if self.current is not mine:
+                        continue
                 self.heard.append(line["text"])
                 self.current = None
             elif self.current is mine:
+                self.incomplete_gen = mine.get("gen")
                 self.speaker.clear()
                 self.current = None
                 self.rec.write("tts_playback", what="line ended without audio",
@@ -298,7 +366,7 @@ class LocalCall:
     CAPTURE_CHECK_S = 0.25
     CAPTURE_RETRY_S = 1.0
     NEXT_CHUNK_TIMEOUT_S = 8.0
-    RETRY_IDLE_TIMEOUT_S = 8.0
+    LINE_IDLE_BUDGET_S = 8.0       # split across both attempts so a stalled line ends within this bound
     PLAY_ATTEMPTS = 2
     WS_SEND_TIMEOUT_S = 5.0
     WS_CLOSE_TIMEOUT_S = 2.0
@@ -309,6 +377,8 @@ class LocalCall:
             capture = None
             mic = None
             try:
+                self.echo_reference.reset()
+                self.rec.write("local_call", what="AEC reference reset", reason="capture stream opening")
                 capture = miniaudio.CaptureDevice(
                     input_format=miniaudio.SampleFormat.SIGNED16, nchannels=1, sample_rate=16000,
                     buffersize_msec=100, device_id=device_id)
@@ -359,7 +429,7 @@ class LocalCall:
         last_played, moved_at = self.speaker.played, time.monotonic()
         while self.current is mine:
             if status["done"] and self.speaker.waiting() == 0:
-                return not status["error"]
+                return self.speaker.played > 0 and not status["error"]
             now = time.monotonic()
             if self.speaker.played != last_played:
                 last_played, moved_at = self.speaker.played, now
@@ -384,6 +454,7 @@ class LocalCall:
         if kind == "line":
             if e.get("gen") != self.gen:
                 self.gen, self.heard = e.get("gen"), []
+                self.incomplete_gen = None
             self.lines.put_nowait({"gen": e.get("gen"), "text": _plain(e.get("text") or ""), "audio": e["audio"]})
         elif kind == "listen" and e.get("audio") and not self.playing:
             self.lines.put_nowait({"gen": None, "text": "", "audio": e["audio"]})      # a sound slipped in, not a reply
@@ -393,17 +464,33 @@ class LocalCall:
             if self.gen is not None:
                 await self._send_ws(json.dumps({"type": "heard", "gen": self.gen, "text": "\n".join([*self.heard, part]).strip()}, ensure_ascii=False))
         elif kind == "finish_line":
+            if not self.lines.empty():
+                self.incomplete_gen = self.gen
             while not self.lines.empty():
-                self.lines.get_nowait()
+                self.incomplete_gen = self.lines.get_nowait().get("gen")
         elif kind in ("hangup", "busy"):
             return False
         elif kind == "error" and e.get("what") in ("settings", "start"):
             return False
         return True
 
-    def _drop(self) -> None:
+    def _drop(self, reason: str = "interrupted") -> None:
         while not self.lines.empty():
-            self.lines.get_nowait()
+            queued = self.lines.get_nowait()
+            if queued.get("gen") is not None:
+                self.incomplete_gen = queued["gen"]
+        mine = self.current
+        if mine is not None:
+            self.incomplete_gen = mine.get("gen")
+            mine["cancelled"] = True
+            mine["cancel_reason"] = reason
+            pieces = mine.get("chunks")
+            if pieces is not None:
+                pieces.put_nowait(None)
+            fetch = mine.get("fetch_task")
+            if fetch is not None and not fetch.done():
+                fetch.cancel()
+            self.rec.write("tts_playback", what="cancelled", reason=reason, text=mine.get("text", "")[:80])
         self.current = None
         self.speaker.clear()
 
@@ -422,7 +509,8 @@ class LocalCall:
                 if time.monotonic() - starved_since >= self.STARVED_S:
                     # The line's fetch or decode stopped without finishing: stop counting it as playing, or the call
                     # believes it is talking forever and never speaks on its own again.
-                    self.current = None
+                    self.incomplete_gen = self.current.get("gen")
+                    self._drop(reason="audio starved")
                     starved_since = None
             else:
                 starved_since = None
@@ -430,14 +518,22 @@ class LocalCall:
                         and (self.speaker.waiting() > 0 or self.speaker.played > 0))
             if sounding:
                 quiet_since = None
+                if self.current is not None:
+                    self.playback_gen = self.current.get("gen")
                 if not self.playing:
                     self.playing = True
-                    await self._send_ws(json.dumps({"type": "playback", "state": "playing"}))
+                    await self._send_ws(json.dumps({"type": "playback", "state": "playing",
+                                                    "gen": self.playback_gen}))
             elif self.playing:
                 quiet_since = quiet_since or time.monotonic()
                 if time.monotonic() - quiet_since > 0.15:
                     self.playing = False
-                    await self._send_ws(json.dumps({"type": "playback", "state": "idle"}))
+                    await self._send_ws(json.dumps({"type": "playback", "state": "idle",
+                                                    "gen": self.playback_gen,
+                                                    "complete": self.incomplete_gen != self.playback_gen}))
+            elif self.incomplete_gen is not None and self.current is None and self.lines.empty():
+                gen, self.incomplete_gen = self.incomplete_gen, None
+                await self._send_ws(json.dumps({"type": "playback", "state": "idle", "gen": gen, "complete": False}))
             if self.trace is not None and time.monotonic() - getattr(self, "traced", 0) > 2.0:
                 self.traced = time.monotonic()
                 try:
@@ -449,11 +545,18 @@ class LocalCall:
                     pass
 
     # ---- the microphone in
-    KEEPALIVE_S = 0.5     # no frame from the device for this long: send silence, the recognizer times out on a gap
+    KEEPALIVE_S = 0.2     # one silent 200 ms frame keeps ASR and the playback reference timeline aligned
     TARGET_RMS = 3000.0   # a quiet microphone is the commonest reason nothing is heard: bring speech up to this level
     MAX_GAIN = 8.0        # at most +18 dB, so room noise is not blown up into speech
 
     async def _mic(self, frames: asyncio.Queue) -> None:
+        from .echo import REFERENCE_FRAME_BYTES, CorrelatedEchoFilter, cancel_echo, make_echo_processor
+
+        processor = make_echo_processor()
+        correlated_echo = CorrelatedEchoFilter()
+        generation = self.echo_reference.generation
+        self.rec.write("local_call", what="AEC started", engine="WebRTC AEC3 + correlated prefilter", sample_rate=16000,
+                       stream_delay_ms=60)
         buf = bytearray()
         while True:
             try:
@@ -461,8 +564,18 @@ class LocalCall:
             except asyncio.TimeoutError:
                 buf += b"\x00" * FRAME          # the stream must never be quiet for eight seconds, or the session ends
             while len(buf) >= FRAME:
-                frame = _louder(bytes(buf[:FRAME]), self.TARGET_RMS, self.MAX_GAIN)
+                near = bytes(buf[:FRAME])
                 del buf[:FRAME]
+                far, current_generation = self.echo_reference.take(FRAME // REFERENCE_FRAME_BYTES)
+                if current_generation != generation:
+                    processor.reset()
+                    correlated_echo.reset()
+                    generation = current_generation
+                    self.rec.write("local_call", what="AEC reset", reason="playback reference restarted",
+                                   generation=generation)
+                without_correlated_echo = correlated_echo.process(near, far)
+                frame = _louder(cancel_echo(processor, without_correlated_echo, far),
+                                self.TARGET_RMS, self.MAX_GAIN)
                 if self.dump is not None:       # JEV_DUMP_MIC: exactly what the recognizer is fed, for a real call
                     self.dump.write(frame)
                 await self._send_ws(frame)
@@ -492,7 +605,7 @@ class LocalCall:
                                        "capture": self._capture(miniaudio, frames, capture_id, loop),
                                        "events": self._events(ws)})
         finally:
-            self._drop()
+            self._drop(reason="call_ended")
             playback.close()
             try:
                 await asyncio.wait_for(ws.close(), self.WS_CLOSE_TIMEOUT_S)
@@ -530,4 +643,8 @@ def available() -> str:
         import miniaudio  # noqa: F401
     except ImportError:
         return 'the microphone and speakers need one more package: pip install "jev-interaction[local]"'
+    try:
+        import pywebrtc_audio  # noqa: F401
+    except ImportError:
+        return 'local speaker echo cancellation needs one more package: pip install "jev-interaction[local]"'
     return ""

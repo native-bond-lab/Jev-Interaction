@@ -55,6 +55,8 @@ class Turn:
     pauses: list[tuple[int, float]] = field(default_factory=list)   # the user's pauses inside it (Utterance.pauses)
     acts: list[str] = field(default_factory=list)   # the agent's action lines written with this turn ("/task ..."): its
                                                     # own words to the responder, never said aloud
+    task_id: int | None = None
+    task_outcome: bool = False
 
 
 @dataclass
@@ -127,9 +129,9 @@ class Ledger:
         self.turns.append(t)
         return t
 
-    def event(self, text: str) -> Turn:
+    def event(self, text: str, *, task_id: int | None = None, task_outcome: bool = False) -> Turn:
         """Something that happened on the call that nobody said: a background task started, came back, asked."""
-        t = Turn("task", text, at=self.clock())
+        t = Turn("task", text, at=self.clock(), task_id=task_id, task_outcome=task_outcome)
         self.turns.append(t)
         return t
 
@@ -177,7 +179,7 @@ class Ledger:
         rows += [(n.at, 1, i, {"note": n.kind, "at": n.at, **n.data}) for i, n in enumerate(self.notes)]
         return [row for *_, row in sorted(rows, key=lambda r: r[:3])]
 
-    def messages(self, me: str = "", max_turns: int = 24) -> list[dict]:
+    def messages(self, me: str = "", max_turns: int = 24, task_results: set[int] | None = None) -> list[dict]:
         """The call as chat messages for the agent on the line now (`me`; "" when there has only ever been one)."""
         out: list[dict] = []
 
@@ -190,6 +192,8 @@ class Ledger:
         for t in self.turns[-max_turns:]:
             mine = not me or t.who in ("", me)
             if t.role == "task":
+                if t.task_outcome and task_results is not None and t.task_id not in task_results:
+                    continue
                 heard(t.text)                               # what happened to a task: known to whoever is on the line
             elif t.role == "agent":
                 said = t.text + ("—" if t.cut else "")

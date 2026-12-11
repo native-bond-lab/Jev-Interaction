@@ -4,6 +4,9 @@
   "description": "Talk to DeepSeek Harness out loud: /interaction brings up a full-duplex voice companion for the session, talking on the harness's own fast model.",
   "type": "module",
   "main": "index.js",
+  "scripts": {
+    "test": "node --test"
+  },
   "files": [
     "index.js",
     "cordis.patch.yml",

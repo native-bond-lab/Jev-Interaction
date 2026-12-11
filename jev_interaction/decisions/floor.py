@@ -93,6 +93,11 @@ class Floor(Decision):
         return no_answer() if not probs and action == "carry_on" else action
 
     async def apply(self, s, answers, ctx):
+        candidate = s.utt
+        if candidate is not None:
+            await s._wait_for_voice_identity(candidate, continue_until_verdict=True)
+            if s.utt is not candidate or ctx.get("gen", s.gen) != s.gen:
+                return
         probs = P(answers, "floor")
         elsewhere = bool(s._someone_else()) or (s._offer_elsewhere() and probs and max(probs, key=probs.get) == "elsewhere")
         if ctx.get("early"):                                # on words not closed yet: only a user who needs the floor

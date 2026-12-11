@@ -18,11 +18,11 @@ def barge_stop_after_ms() -> int:
 
 
 def turn_cap_after_ms(pace: Pace, turn_last_ms: int) -> float:
-    """The hard ceiling after a pause, optionally tuned with JEV_TURN_CAP_MS."""
+    """The hard ceiling after a pause; JEV_TURN_CAP_MS may shorten but never extend it."""
     try:
         value = float(os.getenv("JEV_TURN_CAP_MS") or 0)
         if value > 0:
-            return value
+            return min(max(value, float(pace.max_wait_ms)), float(pace.max_wait_ms + turn_last_ms))
     except ValueError:
         pass
     return float(pace.max_wait_ms + turn_last_ms)
@@ -104,7 +104,7 @@ class Config:
     sparring_min: dict = field(default_factory=lambda: {"jev": 0.5, "bailian": 0.2})   # cutting in (in a pace that does):
                                        # at or over this p(sparring), by judge_provider (the default cut_in policy's line).
                                        # Bailian ranks the moments right but says 0.2 to 0.8 on real sparring
-    turn_last_ms: int = 4000           # ... and this far past the pace's longest wait the agent speaks anyway
+    turn_last_ms: int = 3000           # one extra uncertain-turn grace after the pace's ordinary wait
     listen_finished_max: float = 0.65  # no listening sound once Jev is this sure the user has finished
     quiet_marks_s: tuple = (1.5, 4.0, 10.0, 25.0, 60.0, 120.0)   # when the quiet question is asked (jittered)
     quiet_jitter: float = 0.3

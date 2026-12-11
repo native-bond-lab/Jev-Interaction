@@ -299,7 +299,7 @@ class Hub:
         elif kind == "turn_end":
             self._turn_end(link, e.get("text") or "", e.get("error") or "")
             if link.jobs:
-                await link.jobs[0].tell.activity_done()
+                await link.jobs[0].tell.activity_done(failed=bool(e.get("error")))
         elif kind == "progress":
             link.busy = True
             if link.jobs and (e.get("text") or e.get("steps")):
@@ -307,10 +307,13 @@ class Hub:
                     await link.jobs[0].tell.steps(e.get("summary") or e.get("text") or "", e["steps"])
                 elif e.get("text"):
                     await link.jobs[0].tell.activity(e["text"])
+        elif kind == "update":
+            if link.busy and link.jobs and link.jobs[0].skip == 0 and isinstance(e.get("text"), str):
+                await link.jobs[0].tell.update(e["text"])
         elif kind == "tool_done":
             self._asks_over(link)
             if link.jobs:
-                await link.jobs[0].tell.activity_done()
+                await link.jobs[0].tell.activity_done(failed=bool(e.get("failed")))
         elif kind == "step_done":
             if link.jobs:
                 await link.jobs[0].tell.activity_done()

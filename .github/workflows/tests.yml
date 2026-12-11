@@ -6,6 +6,18 @@ on:
   pull_request:
 
 jobs:
+  deepseek-connector:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm test
+        working-directory: connectors/deepseek-harness
+      - run: node --test bin/connect.test.mjs
+        working-directory: connectors/claude-code
+
   test:
     runs-on: ubuntu-latest
     strategy:

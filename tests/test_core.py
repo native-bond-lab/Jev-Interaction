@@ -97,6 +97,22 @@ async def test_words_not_yet_closed_are_put_to_jev_once_the_voice_has_been_over_
     assert stop["action"] == "yield" and stop["early"]
 
 
+async def test_a_clear_short_asr_interrupt_still_stops_the_agents_reply_immediately():
+    s, events, _ = make({"floor": {"carry_on": 0.02, "yield": 0.96, "finish_first": 0.02}})
+    s.speaking = True
+    s.ledger.agent("The answer is that the change should preserve the existing behavior.")
+    s.vad.voice = True
+
+    await s.on_audio(b"\x00" * 6400)
+    await s.on_segment(Segment("停", final=False))
+    await s.on_audio(b"\x00" * 6400)
+    await asyncio.sleep(0.05)
+
+    decision = next(e for e in events if e.get("type") == "decision" and e.get("what") == "floor")
+    assert decision["action"] == "yield" and decision["early"]
+    assert any(e["type"] == "stop" for e in events)
+
+
 async def test_a_sound_over_the_line_with_no_words_asks_nothing():
     s, events, judge = make({"floor": {"carry_on": 0.1, "yield": 0.9}})
     s.speaking = True
@@ -457,6 +473,389 @@ async def test_the_echo_that_comes_back_just_after_the_line_or_misheard_is_still
     assert s.utt is not None
 
 
+async def test_a_growing_asr_snapshot_replaces_the_half_sentence_before_the_agent_answers():
+    s, events, _ = make({"done": {"finished": 0.9, "continuing": 0.1}})
+    s.llm.out = ("我会先核对当前任务状态，再给你准确结果。",)
+
+    await s.on_segment(Segment("这个 back case 翻好"))
+    await asyncio.sleep(0.05)  # let the first turn judgment settle before the recognizer revises its snapshot
+    await s.on_segment(Segment("这个 back case 翻好了吗？", revises=True))
+    assert s.utt is not None
+    assert s.utt.text == "这个 back case 翻好了吗？"
+    assert len(s.utt.segments) == 1
+
+    s.silence_ms = 200
+    await s.tick()
+
+    assert any(e["type"] == "line" and e["text"] == "我会先核对当前任务状态，再给你准确结果。" for e in events)
+    user_turn = next(turn for turn in s.ledger.turns if turn.role == "user")
+    assert user_turn.text == "这个 back case 翻好了吗？"
+
+
+async def test_the_users_repeated_words_are_kept_when_the_microphone_detects_their_voice():
+    s, events, _ = make({})
+    line = "我刚泡了杯红豆沙，要不要我陪你坐会儿？"
+    s.ledger.agent(line)
+    s.lines["a"] = line
+    s.speaking = True
+    s.vad.voice = True
+    await s.on_audio(b"\x00" * 6400)
+
+    await s.on_segment(Segment(line))
+
+    assert s.utt is not None and s.utt.text == line
+    assert any(e["type"] == "user" and line in e["text"] for e in events)
+
+
+async def test_a_short_tts_echo_fragment_does_not_trigger_jev_but_real_sustained_voice_still_interrupts():
+    from jev_interaction.config import barge_stop_after_ms
+
+    s, events, judge = make({"floor": {"carry_on": 0.0, "yield": 1.0, "finish_first": 0.0, "jump_in": 0.0}})
+    s.speaking = True
+    s.ledger.agent("刚问了编程助手，我马上告诉你。")
+    s.lines["a"] = "刚问了编程助手，我马上告诉你。"
+    s.vad.voice = True
+
+    await s.on_audio(b"\x00" * 6400)
+    await s.on_segment(Segment("刚", final=False))
+    await asyncio.sleep(0.05)
+
+    assert not judge.asked
+    assert not any(event["type"] == "stop" for event in events)
+
+    for _ in range(barge_stop_after_ms() // s.cfg.frame_ms + 1):
+        await s.on_audio(b"\x00" * 6400)
+    await asyncio.sleep(0.05)
+
+    assert any(event["type"] == "stop" for event in events)  # sustained speech still uses the unchanged hard stop
+
+
+async def test_a_final_user_word_matching_the_start_of_the_agents_line_is_kept():
+    s, events, _ = make({})
+    s.speaking = True
+    s.ledger.agent("刚问了编程助手，我马上告诉你。")
+    s.lines["a"] = "刚问了编程助手，我马上告诉你。"
+    s.voice_since_result = s.cfg.voice_min_ms
+
+    await s.on_segment(Segment("刚"))
+
+    assert s.utt is not None and s.utt.text == "刚"
+    assert any(event["type"] == "user" and event.get("text") == "刚" for event in events)
+
+
+async def test_user_speech_before_the_first_reply_audio_cancels_it_and_waits_for_their_turn():
+    from jev_interaction.utterance import Utterance
+
+    s, events, judge = make({"done": {"finished": 0.1, "continuing": 0.9}})
+    started = asyncio.Event()
+
+    class WaitingResponder:
+        async def lines(self, messages, max_tokens=160):
+            started.set()
+            await asyncio.Future()
+            yield "This pending reply must not be played."
+
+    s.llm = WaitingResponder()
+    s.utt = Utterance(1, time.monotonic(), [(0.0, "Please answer this.")])
+    response = s._spawn(s.respond("spoke"))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+
+    await s.on_segment(Segment("Wait, I'm still thinking."))
+    await asyncio.sleep(0.05)
+
+    assert response.cancelled()
+    assert s.utt is not None and s.utt.text == "Wait, I'm still thinking."
+    assert s.user_pending and not s.generating and not s.speaking
+    assert "done" in {name for asked, _ in judge.asked for name in asked}
+    assert not any(e["type"] == "line" and e["text"] == "This pending reply must not be played."
+                   for e in events)
+    assert any(e["type"] == "stop" for e in events)
+
+
+async def test_vad_noise_before_asr_words_does_not_cancel_a_pending_reply():
+    from jev_interaction.utterance import Utterance
+
+    s, events, _ = make({})
+    started = asyncio.Event()
+
+    class WaitingResponder:
+        async def lines(self, messages, max_tokens=160):
+            started.set()
+            await asyncio.Future()
+            yield "This pending reply must not be played."
+
+    s.llm = WaitingResponder()
+    s.utt = Utterance(1, time.monotonic(), [(0.0, "Please answer this.")])
+    response = s._spawn(s.respond("spoke"))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+
+    s.vad.voice = True
+    await s.on_audio(b"\x00" * 6400)
+    await asyncio.sleep(0.05)
+
+    assert not response.cancelled()
+    assert s.generating and not s.speaking
+
+    await s.on_segment(Segment("Wait, I'm still thinking.", final=False))
+    await asyncio.sleep(0.05)
+
+    assert response.cancelled()
+    assert s.utt is not None and s.utt.heard == "Wait, I'm still thinking."
+    assert not s.generating and not s.speaking
+    assert not any(e["type"] == "line" and e["text"] == "This pending reply must not be played."
+                   for e in events)
+    assert any(e["type"] == "stop" for e in events)
+
+
+async def test_user_voice_before_playback_is_not_hidden_by_the_playback_vad_threshold():
+    from jev_interaction.utterance import Utterance
+
+    line_sent = asyncio.Event()
+
+    async def notify(event):
+        if event["type"] == "line":
+            line_sent.set()
+
+    s, _, _ = scripted_session(send=notify)
+    started = asyncio.Event()
+
+    class PlaybackAwareVAD:
+        def __init__(self):
+            self.playing = []
+
+        def voiced_ms(self, pcm, playing):
+            self.playing.append(playing)
+            return 80 if not playing else 0
+
+    class StreamingResponder:
+        async def lines(self, messages, max_tokens=160):
+            started.set()
+            yield "The reply is queued but not audible yet."
+            await asyncio.Future()
+
+    vad = PlaybackAwareVAD()
+    s.vad = vad
+    s.llm = StreamingResponder()
+    s.utt = Utterance(1, time.monotonic(), [(0.0, "Please answer this.")])
+    response = s._spawn(s.respond("spoke"))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    await asyncio.wait_for(line_sent.wait(), timeout=1.0)
+    assert s.speaking and not s.response_state["played"]
+
+    await s.on_audio(b"\x00" * 6400)
+    assert not response.cancelled()
+    await s.on_segment(Segment("I'm not finished yet.", final=False))
+    await asyncio.sleep(0.05)
+
+    assert vad.playing == [False]
+    assert response.cancelled()
+    assert s.utt is not None and s.utt.heard == "I'm not finished yet."
+    assert not s.generating and not s.speaking
+
+
+async def test_a_voice_wake_without_recognized_words_asks_for_a_repeat_instead_of_silently_sleeping():
+    s, events, _ = make({})
+    s.speak_language = "zh"
+    s.asleep = True
+    await s.wake("voice")
+
+    s.vad.voice = True
+    await s.on_audio(b"\x00" * 6400)
+    s.vad.voice = False
+    for _ in range(8):
+        await s.on_audio(b"\x00" * 6400)
+
+    assert s.utt is None and not s.asleep and s.woke == "voice"
+    deadline = time.monotonic() + 1.0
+    while s.beat["asr_frames_sent"] < 9 and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    assert s.beat["asr_frames_sent"] >= 9
+
+    s.woke_at = time.monotonic() - s.ASR_WAKE_GRACE_S - 0.1
+    await s.tick()
+
+    assert not s.asleep
+    assert any(e["type"] == "line" and e["text"] == "刚才没听清，你再说一遍？" for e in events)
+
+
+async def test_a_voice_wake_resets_stale_asr_watchdog_counters_before_replaying_audio():
+    s, _, _ = make({})
+
+    class RestartableASR:
+        error = None
+
+        def __init__(self):
+            self.restarts = 0
+
+        async def restart(self):
+            self.restarts += 1
+
+        async def close(self):
+            pass
+
+    asr = RestartableASR()
+    s.asr = asr
+    s.asleep = True
+    stale = time.monotonic() - 90
+    s.asr_at = s.asr_stream_at = s.asr_final_at = stale
+    s.voice_since_result = s.voice_since_final = 2500
+
+    await s.wake("voice")
+    s.voice_at = time.monotonic()
+    s._asr_watch(time.monotonic())
+    await asyncio.sleep(0.05)
+
+    assert asr.restarts == 0
+    assert s.asr_at > stale and s.asr_stream_at > stale
+    assert s.voice_since_result == 0 and s.voice_since_final == 0
+
+
+async def test_sparse_voice_after_a_long_asr_pause_does_not_keep_reopening_the_recognizer():
+    s, _, _ = make({})
+
+    class RestartableASR:
+        error = None
+
+        def __init__(self):
+            self.restarts = 0
+
+        async def restart(self):
+            self.restarts += 1
+
+        async def close(self):
+            pass
+
+    asr = RestartableASR()
+    s.asr = asr
+    now = time.monotonic()
+    s.asr_at = s.asr_final_at = s.asr_stream_at = now - 90
+    s.voice_at = now - 1
+    s.voice_since_result = 0
+    s.voice_since_final = 200                         # one brief VAD blip is not a stuck recognizer
+
+    s._asr_watch(now)
+    await asyncio.sleep(0.05)
+    assert asr.restarts == 0
+
+    s.voice_since_final = s.ASR_VOICE_MS + 1
+    s._asr_watch(now)
+    await asyncio.sleep(0.05)
+    assert asr.restarts == 1
+    assert s.asr_stream_at >= now and s.asr_at >= now
+    assert s.voice_since_result == 0 and s.voice_since_final == 0
+
+    s._asr_watch(now + 1)
+    await asyncio.sleep(0.05)
+    assert asr.restarts == 1
+
+
+async def test_an_empty_model_reply_says_it_failed_instead_of_falling_back_to_a_vague_hmm():
+    s, events, _ = make({})
+    s.speak_language = "zh"
+    s.llm.out = ()
+    class CaptureRecorder:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event, **data):
+            self.events.append({"event": event, **data})
+
+        def close(self):
+            pass
+    s.rec = CaptureRecorder()
+
+    await s.respond("spoke")
+
+    assert [e["text"] for e in events if e["type"] == "line"] == ["抱歉，刚才没答出来。我在听，你再说一次？"]
+    assert [e["attempt"] for e in s.rec.events if e.get("event") == "no_reply"] == [1, 2]
+
+
+async def test_an_empty_uncertain_turn_reply_still_tells_the_user_the_responder_failed():
+    s, events, _ = make({})
+    s.speak_language = "zh"
+    s.llm.out = ()
+
+    await s.respond("trailed")
+
+    assert [e["text"] for e in events if e["type"] == "line"] == [
+        "抱歉，刚才没答出来。我在听，你再说一次？"
+    ]
+
+
+async def test_an_empty_task_report_does_not_mark_the_task_update_as_heard():
+    from jev_interaction import tasks as T
+
+    s, events, _ = make({})
+    s.speak_language = "zh"
+    s.llm.out = ()
+    task = T.Task(1, "agent", "confirm a change", 0.0, status=T.WAITING, news=True)
+    s.tasks.append(task)
+
+    await s.respond("task_back")
+
+    assert [e["text"] for e in events if e["type"] == "line"] == [
+        "任务消息还在，但我刚才没能说清。你问我，我再试一次。"
+    ]
+    assert task.news
+
+
+async def test_user_voice_after_reply_playback_does_not_use_the_preplay_cancel_path():
+    from jev_interaction.utterance import Utterance
+
+    line_sent = asyncio.Event()
+    vad_states = []
+
+    async def notify(event):
+        if event["type"] == "line":
+            line_sent.set()
+
+    s, _, _ = scripted_session(send=notify)
+    started = asyncio.Event()
+
+    class StreamingResponder:
+        async def lines(self, messages, max_tokens=160):
+            started.set()
+            yield "The reply has started."
+            await asyncio.Future()
+
+    class PlaybackAwareVAD:
+        def voiced_ms(self, pcm, playing):
+            vad_states.append(playing)
+            return 80
+
+    s.vad = PlaybackAwareVAD()
+    s.llm = StreamingResponder()
+    s.utt = Utterance(1, time.monotonic(), [(0.0, "Please answer this.")])
+    response = s._spawn(s.respond("spoke"))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    await asyncio.wait_for(line_sent.wait(), timeout=1.0)
+    await s.on_client({"type": "playback", "state": "playing"})
+
+    s.vad.voice = True
+    await s.on_audio(b"\x00" * 6400)
+    await s.on_segment(Segment("I'm adding one more thought."))
+
+    assert not response.cancelled()
+    assert s.response_state is not None and s.response_state["played"]
+    assert s.utt is not None and s.utt.text == "I'm adding one more thought."
+    assert vad_states == [True]
+
+
+async def test_a_late_playback_start_from_an_old_reply_does_not_extend_the_called_reply_guard():
+    s, _, _ = make({})
+    s.gen = 2
+    s.called_response = {
+        "gen": 2,
+        "started_at": None,
+        "preplay_until": time.monotonic() + s.CALLED_PREPLAY_S,
+    }
+
+    await s.on_client({"type": "playback", "state": "playing", "gen": 1})
+
+    assert s.called_response["started_at"] is None
+    assert not s.speaking
+
+
 async def test_a_detector_that_measures_voice_is_asked_how_much_and_told_when_the_line_plays():
     s, events, _ = make({})
 
@@ -727,16 +1126,38 @@ async def test_a_silence_after_unfinished_words_stays_the_users_until_jev_is_sur
     s.utt = Utterance(1, time.monotonic(), [(0.0, "and it pushed my cup off too.")])
     s.judged = {"finished": 0.2, "drawn": True}
     asked = len(s.llm.seen)
-    s.silence_ms = s.cfg.pace("normal").max_wait_ms + 1000         # past the longest wait: no clock hands her the turn
+    s.cfg.turn_reask_ms = (1000, 1500, 2000)
+    s.silence_ms = s.cfg.pace("normal").max_wait_ms + 800          # one short grace remains: the turn is not taken yet
     assert not await TURN_DECISION.on_tick(s, time.monotonic())
     assert len(s.llm.seen) == asked and s.utt is not None
-    s.silence_ms = s.cfg.turn_reask_ms[-1]                         # the quiet grows: Jev is asked again, the listen
+    s.silence_ms = s.cfg.turn_reask_ms[-1]                         # one last turn question before the hard ceiling
     await TURN_DECISION.on_tick(s, time.monotonic())               # question with it
     await asyncio.sleep(0.05)
-    assert "listen" in judge.asked[-1][0] and "quiet for 4.0 s" in judge.asked[-1][1]["call"]
+    assert "listen" in judge.asked[-1][0] and "quiet for 2.0 s" in judge.asked[-1][1]["call"]
     s.silence_ms = s.cfg.pace("normal").max_wait_ms + s.cfg.turn_last_ms
     assert await TURN_DECISION.on_tick(s, time.monotonic())        # a long silence: she speaks, and her line is told why
     assert "silent for" in s.llm.seen[-1][-1]["content"] and s.utt is None
+
+
+@pytest.mark.asyncio
+async def test_a_low_confidence_pause_uses_the_three_second_turn_grace(monkeypatch):
+    from jev_interaction.decisions.turn import TURN as TURN_DECISION
+    from jev_interaction.utterance import Utterance
+
+    monkeypatch.setenv("JEV_TURN_CAP_MS", "10000")
+    s, events, _ = scripted_session()
+    s.utt = Utterance(1, time.monotonic(), [(0.0, "I think it still needs another check.")])
+    s.judged = {"finished": 0.2, "go": False, "drawn": True}
+    assert s.cfg.turn_last_ms == 3000
+    cap = s.params().max_wait_ms + s.cfg.turn_last_ms
+
+    s.silence_ms = cap - 1
+    assert not await TURN_DECISION.on_tick(s, time.monotonic())
+    s.silence_ms = cap
+    assert await TURN_DECISION.on_tick(s, time.monotonic())
+
+    assert s.utt is None
+    assert any(e["type"] == "line" for e in events)
 
 
 @pytest.mark.asyncio
@@ -928,3 +1349,40 @@ def test_bailian_asks_each_pace_against_the_plain_one_and_cuts_in_at_its_own_lin
     assert list(q["pace_eager__r"]["criteria"]) == ["no", "yes"]
     assert Q.pace_probs(B.merge({"pace_eager": {"probabilities": {"yes": 0.9, "no": 0.1}}}), list(paces), "normal")["eager"] > 0.5
     assert Config(judge_provider="bailian").policies["cut_in"].default == 0.2 and Config().policies["cut_in"].default == 0.5
+
+
+async def test_a_recognizer_restarted_in_place_gets_a_reader_for_its_fresh_stream():
+    s, _, _ = make({})
+
+    class RestartableASR:
+        error = None
+        finished = False
+
+        def __init__(self):
+            self.restarts, self.streams = 0, 0
+
+        async def restart(self):
+            self.restarts += 1
+
+        async def segments(self):
+            self.streams += 1
+            if self.streams == 1:
+                return                            # the first stream ends its results: the vendor closed it
+            await asyncio.Event().wait()
+            yield
+
+        async def close(self):
+            pass
+
+    asr = RestartableASR()
+    s.asr = asr
+    s._asr_segments_task = s._spawn(s._segments_loop(asr))
+    await asyncio.sleep(0.05)
+    assert s._asr_segments_task.done() and s.asr_needs_restart
+
+    s._asr_watch(time.monotonic())
+    await asyncio.sleep(0.05)
+
+    assert asr.restarts == 1 and asr.streams == 2
+    assert not s._asr_segments_task.done()
+    s._asr_segments_task.cancel()
