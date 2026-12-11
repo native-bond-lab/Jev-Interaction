@@ -39,3 +39,11 @@ Each model has its own cosines. CAM++ is read at 0.50 (theirs) and 0.30 (someone
 voices, each kept from two sentences and compared with the others' sentences, whole and their first second: the kept
 voice scored 0.47 to 0.62, the others 0.01 to 0.46; 41 of 48 other-voice clips were called someone else's, 7 doubtful,
 none the owner's. Synthesized voices are not a room: the lines want checking on real ones.
+
+## Introductions
+
+The first call on a machine is a meeting, so both sides introduce themselves: the agent says who it is and what it is
+for, and asks what to call the user. The name is read from the user's own lines by the responder's model and kept
+beside the voiceprint in `owner.json` (the name only). From then on the responder and Jev are both told what the user
+is called, which also helps tell a colleague calling the user by name from the user talking to the agent. A machine
+that already has a voiceprint and no name is asked once, at the next greeting. Delete `owner.json` to be asked again.

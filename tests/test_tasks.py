@@ -1114,3 +1114,23 @@ def test_an_even_answer_does_not_hold_back_a_result_they_asked_for():
     ask = lambda w, m: {"task_report": {"probabilities": {"still_waiting": w, "moved_on": m}}}
     assert report.should_report(ask(0.455, 0.545)) and not report.should_report(ask(0.02, 0.98))
     assert not report.should_report({})
+
+
+async def test_meeting_for_the_first_time_they_introduce_themselves_and_the_name_is_kept_for_later_calls(tmp_path):
+    from jev_interaction.testing import FakeEmbedder, scripted_session
+    path = tmp_path / "voiceprint.npz"
+    s, events, judge = scripted_session(embedder=FakeEmbedder(), owner_print=path)
+    await s.start()
+    await settle()
+    assert any("ask what to call them" in t.text for t in s.ledger.turns)              # both sides of an introduction
+    s.ledger.user("你好，叫我 Adam 就行。", "")
+    s.llm.out = ("NONE",)
+    await s._learn_name()
+    assert not s.owner_name and not (tmp_path / "owner.json").exists()                 # nothing said yet: nothing kept
+    s.llm.out = ("Adam",)
+    await s._learn_name()
+    assert s.owner_name == "Adam" and "asked to be called Adam" in s.system
+    from jev_interaction.judge import state as S
+    assert "The user is called Adam." in S.header(s.p, s.pace, s.ledger, 4, 200, "", s.owner_name)
+    s2, _, _ = scripted_session(embedder=FakeEmbedder(), owner_print=path)
+    assert s2.owner_name == "Adam" and "asked to be called Adam" in s2.system          # the next call knows who it is beside

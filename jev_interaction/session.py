@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import json
 import os
 import random
 import re
@@ -175,7 +176,10 @@ class Session:
             speech = registry.speech_prompt()
         self.executors = dict(executors or {})   # kind -> who does that kind of background task (tasks.py)
         work = "\n\n" + T.prompt(self.executors) if self.executors else ""     # a call with no tasks reads the prompt as before
-        self._system = lambda p: system_template.format(name=p.name, profile=p.prompt or p.task, speech=speech) + work
+        self.owner_name = ""                     # what the person whose machine this is asked to be called (_learn_name)
+        self._system = lambda p: (system_template.format(name=p.name, profile=p.prompt or p.task, speech=speech) + work
+                                  + (f"\n\nThe person you are beside asked to be called {self.owner_name}."
+                                     if self.owner_name else ""))
         self.system = self._system(profile)
         self.policies = {**Config().policies, **self.cfg.policies, **profile.policies}   # a task type may bring its own;
         # a Config(policies=...) written before a decision existed keeps that decision's default
@@ -220,6 +224,14 @@ class Session:
         self.owner_print = owner_print if embedder is not None else None
         self.meeting = self.owner_print is not None and not self.voiceprint.load(self.owner_print)
         self.meeting_audio = bytearray()
+        self.owner_file = self.owner_print.with_name("owner.json") if self.owner_print is not None else None
+        self.name_asks = 0                       # how many of their lines were read for what to call them
+        if self.owner_file is not None and self.owner_file.exists():
+            try:
+                self.owner_name = str(json.loads(self.owner_file.read_text(encoding="utf-8")).get("name") or "")[:40]
+            except (OSError, ValueError):
+                self.owner_name = ""
+            self.system = self._system(self.p)
         self._owner_checked: set[int] = set()    # utterances whose voice over the line was already checked (_stop_for_owner)
         self.wake_wait_ms = 0                    # asleep with a kept print: audio heard since enough voice to wake
         self.other_speaker_active = False
@@ -270,9 +282,13 @@ class Session:
         self._reset_quiet()
         if greet:
             if self.meeting:
-                self.ledger.event("(this is the first time you talk with them here, and you do not know their voice yet. "
-                                  "As you greet them, ask them to just talk to you for a little while, about anything, so "
-                                  "that you can tell their voice from other people's in the room)")
+                self.ledger.event("(this is the first time the two of you meet, so you introduce yourselves as people do: "
+                                  "say who you are and what you are here for, and ask what to call them. You do not know "
+                                  "their voice yet either: have them talk to you for a little while, about themselves or "
+                                  "anything, so that you can tell their voice from other people's in the room)")
+            elif self.owner_file is not None and not self.owner_name:
+                self.ledger.event("(you know their voice, and you never learned what to call them: tell them your name "
+                                  "and ask theirs when you greet them)")
             await self.respond("pickup")
 
     async def close(self):
@@ -1066,6 +1082,9 @@ class Session:
         """An answered utterance teaches the caller's print, unless it was judged someone else's."""
         if self.meeting and self.embedder is not None and self.embedder.ready:
             await self._meet(u)
+        if self.owner_file is not None and not self.owner_name and self.name_asks < self.NAME_ASKS and u.text:
+            self.name_asks += 1
+            self._spawn(self._learn_name())
         if self.embedder is None or u.speech_ms < self.cfg.voice_enroll_ms or (u.who or {}).get("label") == "other":
             return
         if self.voiceprint.owner and (u.who or {}).get("label") != "caller":
@@ -1076,6 +1095,38 @@ class Session:
         if emb is not None:
             self.voiceprint.add(u.id, emb, u.level)
             self.rec.write("voice_enroll", utt=u.id, n=len(self.voiceprint.entries))
+
+    NAME_ASKS = 6                        # their first lines of a call are read for what to call them, while it is unknown
+    NAME_PROMPT = ("Below is what a person said to a voice assistant that had just asked what to call them. The text is "
+                   "recognized speech and may hold errors. If they said what they want to be called, reply with that name "
+                   "alone, as they said it. If they did not, reply with the single word NONE.")
+
+    async def _learn_name(self) -> None:
+        """The other half of the introduction: what they asked to be called, read from their own lines by the
+        responder's model and kept beside the voiceprint (owner.json), so every later call knows who it is beside."""
+        said = "\n".join(t.text for t in self.ledger.turns[-12:] if t.role == "user" and t.text)
+        if not said:
+            return
+        name = ""
+        try:
+            async for piece in self.llm.lines([{"role": "system", "content": self.NAME_PROMPT},
+                                               {"role": "user", "content": said}], max_tokens=20):
+                name += piece
+        except Exception as exc:  # noqa: BLE001 - not knowing a name is no reason to disturb the call
+            self.rec.write("owner", error=f"{type(exc).__name__}: {str(exc)[:120]}")
+            return
+        name = name.strip().strip("\"'。.，, ")
+        if not name or name.upper() == "NONE" or len(name) > 40 or "\n" in name or self.owner_name:
+            return
+        self.owner_name = name
+        self.system = self._system(self.p)
+        try:
+            self.owner_file.write_text(json.dumps({"name": name}, ensure_ascii=False), encoding="utf-8")
+            self.owner_file.chmod(0o600)
+        except OSError as exc:
+            self.rec.write("owner", error=f"{type(exc).__name__}: {str(exc)[:120]}")
+        self.rec.write("owner", what="name kept")
+        self.ledger.event(f"(they asked to be called {name}: you will know it from now on)")
 
     MEET_SECONDS = 8.0                   # this much of their voice, over the words it answered, makes the kept print
 
