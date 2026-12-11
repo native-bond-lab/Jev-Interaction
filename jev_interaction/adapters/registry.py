@@ -104,6 +104,8 @@ def selected(kind: str) -> str | None:
         return (os.getenv(SELECTOR[kind]) or "").strip().lower() or default or DEFAULT[kind]
     if kind in OPTIONAL:
         name, default = OPTIONAL_SELECTOR[kind]
+        if kind == "voiceprint" and _installed("sherpa_onnx") and not _installed("speechbrain"):
+            default = "sherpa"                    # the light one, where the heavy one is not installed
         v = (os.getenv(name) or "").strip().lower() or default
         return None if v in ("off", "0", "false", "no") else default if v in ("on", "1", "true", "yes") else v
     return DEFAULT[kind]
@@ -454,3 +456,14 @@ def _ecapa(**_):
 
 register("sound", "smart-turn", _smart_turn, label="SmartTurn v3.2")
 register("voiceprint", "ecapa", _ecapa, label="ECAPA-TDNN (speechbrain)")
+
+
+def _sherpa_speaker(**_):
+    """CAM++ speaker embeddings on sherpa-onnx, no torch: `pip install "jev-interaction[speaker]"`. None without it."""
+    if not _installed("sherpa_onnx"):
+        return None
+    from .sherpa_speaker import SherpaSpeakerEmbedder
+    return SherpaSpeakerEmbedder()
+
+
+register("voiceprint", "sherpa", _sherpa_speaker, label="CAM++ (sherpa-onnx)")

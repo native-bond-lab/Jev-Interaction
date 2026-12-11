@@ -14,7 +14,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 EXPORTS = {"Session", "Profile", "Config", "Pace", "preset", "PRESETS", "JevClient", "Recorder", "Decision", "DECISIONS",
            "register", "Policy", "SamplePolicy", "ThresholdPolicy", "ArgmaxPolicy", "Task", "Executor", "FunctionExecutor"}
 SESSION_ARGS = ["profile", "send", "judge", "recognizer", "responder", "vad", "config", "recorder", "system_template",
-                "speech", "cast", "embedder", "sound", "executors"]
+                "speech", "cast", "embedder", "sound", "executors", "owner_print"]
 CONFIG_FIELDS = {"language", "frame_ms", "sample_rate", "paces", "start_pace", "opening_turns", "policies", "voice_min_ms",
                  "overlap_ask_ms", "echo_tail_s", "pause_mark_ms", "sound_close_ms", "listen_gap_s", "listen_gap_jitter", "listen_min_gap_s", "listen_due_min", "turn_reask_ms",
                  "turn_last_ms", "listen_finished_max", "quiet_marks_s", "quiet_jitter", "check_min_quiet_s",

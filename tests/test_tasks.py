@@ -972,3 +972,46 @@ async def test_words_of_its_own_they_let_pass_come_less_often_and_then_not_at_al
     await s.tick()
     await settle()
     assert len(lines(events)) == said                                    # two let pass: none until they speak
+
+
+async def test_with_their_kept_print_a_colleagues_voice_does_not_wake_it_and_theirs_does(tmp_path):
+    from jev_interaction.testing import FakeEmbedder
+    from jev_interaction.voiceprint import Voiceprint
+    emb = FakeEmbedder()
+    mine, theirs = b"\x01" * 6400, b"\x05" * 6400                       # FakeEmbedder: the first byte is whose voice
+    kept = Voiceprint()
+    for k in range(3):
+        kept.add(-1 - k, emb.embed(mine * 5), -20.0)
+    kept.save(tmp_path / "voiceprint.npz")
+
+    s, events, judge, ex, heard = await asleep_with_a_task()
+    s.embedder = emb
+    assert s.voiceprint.load(tmp_path / "voiceprint.npz") and s.voiceprint.owner
+    s.vad.voice = True
+    for _ in range(8):                                                   # a colleague talks beside them
+        await s.on_audio(theirs)
+    assert s.asleep and not heard and not any(e.get("type") == "wake" for e in events)
+    s.vad.voice = False
+    for _ in range(7):
+        await s.on_audio(FRAME)
+    s.vad.voice = True
+    for _ in range(5):                                                   # a second of their own voice
+        await s.on_audio(mine)
+    assert not s.asleep and {"type": "wake", "why": "voice"} in events
+
+
+def test_a_kept_print_is_not_pushed_out_or_taught_by_what_a_call_hears(tmp_path):
+    import numpy as np
+
+    from jev_interaction.voiceprint import ENROLL_MAX, Voiceprint
+    a = np.eye(8, dtype=np.float32)
+    kept = Voiceprint()
+    kept.add(-1, a[0], -20.0)
+    kept.add(-2, a[0], -20.0)
+    kept.save(tmp_path / "v.npz")
+    vp = Voiceprint()
+    assert vp.load(tmp_path / "v.npz") and vp.owner
+    for uid in range(1, ENROLL_MAX + 6):
+        vp.add(uid, a[0], -20.0)
+    assert [e[0] for e in vp.entries][:2] == [-1, -2] and len(vp.entries) == ENROLL_MAX + 2
+    assert not Voiceprint().load(tmp_path / "missing.npz")

@@ -46,7 +46,7 @@ from .ledger import Ledger, Turn
 from .profile import Profile
 from .recorder import Recorder
 from .utterance import Utterance, frame_db, is_far
-from .voiceprint import MIN_ENROLL, Voiceprint
+from .voiceprint import MIN_ENROLL, Voiceprint, voiced_parts
 
 SYSTEM_TEMPLATE = (__import__("pathlib").Path(__file__).parent / "prompts" / "system.md").read_text(encoding="utf-8")
 
@@ -139,7 +139,7 @@ class Session:
     def __init__(self, profile: Profile, *, send: Callable[[dict], Awaitable[None]], judge: JevClient, recognizer: Recognizer,
                  responder: Responder, vad: VAD, config: Config | None = None, recorder: Recorder | None = None,
                  system_template: str = SYSTEM_TEMPLATE, speech: str | None = None, cast: dict[str, Profile] | None = None,
-                 embedder=None, sound=None, executors: dict[str, T.Executor] | None = None):
+                 embedder=None, sound=None, executors: dict[str, T.Executor] | None = None, owner_print=None):
         self.p, self.cfg, self.send_event = profile, config or Config(), send
         self.safe_words = configured_safe_words(self.cfg)
         self.quiet_words = configured_quiet_words()
@@ -209,7 +209,15 @@ class Session:
         self.listen_gap = self.cfg.listen_gap_s  # to the next sound that could be left out; moved after each one
         self.caller_levels: list[float] = []   # loudness of the utterances answered as the caller's (Config.far_db)
         self.embedder = embedder                # speaker embeddings for the caller's voiceprint; None: no voiceprint
-        self.voiceprint = Voiceprint(self.cfg.voice_same, self.cfg.voice_other, self.cfg.far_db or 10.0, self.cfg.voice_verdict_ms)
+        # each speaker model has its own cosines: one that names its lines (adapters/sherpa_speaker.py) is read by them
+        self.voiceprint = Voiceprint(getattr(embedder, "same", None) or self.cfg.voice_same,
+                                     getattr(embedder, "other", None) or self.cfg.voice_other,
+                                     self.cfg.far_db or 10.0, self.cfg.voice_verdict_ms)
+        # owner_print: the file of the owner's kept print (their own machine). With one, the voice is known from the
+        # first word, and a sound that is clearly not theirs does not wake a quiet session (_doze)
+        if embedder is not None and owner_print is not None:
+            self.voiceprint.load(owner_print)
+        self.wake_wait_ms = 0                    # asleep with a kept print: audio heard since enough voice to wake
         self.other_speaker_active = False
         self.other_speaker_quiet_ms = 0
         self.other_speaker_probe = bytearray()
@@ -974,20 +982,12 @@ class Session:
             waited += 0.2
         if not self.embedder.ready:
             return 0
-        frame = self.cfg.sample_rate * 2 * self.cfg.frame_ms // 1000
-        frames = [pcm[i:i + frame] for i in range(0, len(pcm) - frame + 1, frame)]
-        if not frames:
+        parts, level, seconds = voiced_parts(pcm, self.cfg.sample_rate, self.cfg.frame_ms, self.ENROLL_SECONDS_PER_PART)
+        if not parts:
             return 0
-        dbs = [frame_db(f) for f in frames]
-        loud = sorted(dbs)[len(dbs) // 2:]
-        level = sum(loud) / len(loud)
-        voiced = b"".join(f for f, d in zip(frames, dbs) if d >= max(level - 20.0, -55.0))
-        seconds = len(voiced) / (self.cfg.sample_rate * 2)
-        parts = max(2, min(4, int(seconds // self.ENROLL_SECONDS_PER_PART)))
-        step = len(voiced) // parts // 2 * 2
         n = 0
-        for k in range(parts):
-            emb = await asyncio.to_thread(self.embedder.embed, voiced[k * step:(k + 1) * step])
+        for k, part in enumerate(parts):
+            emb = await asyncio.to_thread(self.embedder.embed, part)
             if emb is not None:
                 self.voiceprint.add(-1 - k, emb, level)
                 n += 1
@@ -998,6 +998,8 @@ class Session:
         """An answered utterance teaches the caller's print, unless it was judged someone else's."""
         if self.embedder is None or u.speech_ms < self.cfg.voice_enroll_ms or (u.who or {}).get("label") == "other":
             return
+        if self.voiceprint.owner and (u.who or {}).get("label") != "caller":
+            return                                # a kept print learns only from a voice it already knows as theirs
         emb = (u.who or {}).get("emb")
         if emb is None:
             emb = await self._embed(u)
@@ -1545,7 +1547,7 @@ class Session:
         (Config.wake_voice_ms of it), a task's news, or the client wakes the session. Not while anyone has the floor."""
         if self.asleep or self.closed or self.utt is not None or self.speaking or self.generating:
             return False
-        self.asleep, self.wake_ms, self.woke = True, 0, ""
+        self.asleep, self.wake_ms, self.woke, self.wake_wait_ms = True, 0, "", 0
         self.woke_at = 0.0
         self.from_beside, self.stretch_turns, self.settled = False, 0, False
         self.preroll.clear()
@@ -1568,16 +1570,38 @@ class Session:
         await self.send(type="wake", why=why)
         return True
 
+    WAKE_VOICE_CHECK_MS = 1000           # asleep with a kept print: this much is heard before waking, to tell whose voice
+
     async def _doze(self, pcm: bytes) -> None:
         """A frame while asleep: kept for a moment, and listened to only for a voice. Enough of it in a row wakes the
         session, which then hears the kept audio as if it had been awake, so the first words are not lost."""
         self.preroll += pcm
         del self.preroll[:-(self.cfg.sample_rate * 2 * self.cfg.sleep_preroll_ms // 1000)]
         voiced, heard = self._voice(pcm)
-        self.wake_ms = self.wake_ms + heard if voiced else 0
-        if self.wake_ms < self.cfg.wake_voice_ms:
-            return
+        if self.wake_wait_ms:                     # enough voice already: hearing a little more of it, to know whose
+            self.wake_wait_ms += len(pcm) * 1000 // (self.cfg.sample_rate * 2)
+            if self.wake_wait_ms < self.WAKE_VOICE_CHECK_MS:
+                return
+        else:
+            self.wake_ms = self.wake_ms + heard if voiced else 0
+            if self.wake_ms < self.cfg.wake_voice_ms:
+                return
+            if self._voice_filter_available() and self.voiceprint.owner:
+                self.wake_wait_ms = self.wake_ms
+                return
         held, frame = bytes(self.preroll), self.cfg.sample_rate * 2 * self.cfg.frame_ms // 1000
+        if self.wake_wait_ms:
+            self.wake_wait_ms = 0
+            clip = held[-(self.cfg.sample_rate * 2 * self.WAKE_VOICE_CHECK_MS // 1000):]
+            try:
+                emb = await asyncio.to_thread(self.embedder.embed, clip)
+            except Exception:  # noqa: BLE001 - a model that fails is no reason to stay deaf
+                emb = None
+            who = self.voiceprint.judge(emb, None, self.cfg.voice_verdict_ms)
+            self.rec.write("voice", what="wake check", label=who["label"], sim=who["sim"])
+            if who["label"] == "other":           # someone else in the room: it stays as it was, and says nothing
+                self.wake_ms = 0
+                return
         self.preroll.clear()
         await self.wake("voice")
         for i in range(0, len(held), frame):

@@ -470,6 +470,7 @@ async def call(ws: WebSocket):
         session = Session(profile, send=send, judge=judge, recognizer=make_recognizer(language),
                           responder=registry.create("llm"), vad=best_vad(), config=cfg, cast=cast, embedder=EMBEDDER, sound=SOUND,
                           executors={HUB.kind: HUB.executor()} if HUB is not None else None,
+                          owner_print=paths.home() / "voiceprint.npz" if HUB is not None else None,   # theirs, kept here
                           recorder=Recorder(paths.runs_dir() / f"call-{time.strftime('%Y%m%d-%H%M%S')}.jsonl" if RECORD else None))
         session.recognizer_factory = lambda: make_recognizer(language)
         if voice and EMBEDDER is not None:
