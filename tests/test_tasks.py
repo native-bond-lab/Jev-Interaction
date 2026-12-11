@@ -1164,3 +1164,36 @@ async def test_meeting_for_the_first_time_they_introduce_themselves_and_the_name
     assert "The user is called Adam." in S.header(s.p, s.pace, s.ledger, 4, 200, "", s.owner_name)
     s2, _, _ = scripted_session(embedder=FakeEmbedder(), owner_print=path)
     assert s2.owner_name == "Adam" and "asked to be called Adam" in s2.system          # the next call knows who it is beside
+
+
+def test_a_kept_print_keeps_learning_and_tells_apart_someone_who_sounds_alike(tmp_path):
+    import numpy as np
+
+    from jev_interaction.voiceprint import Voiceprint
+
+    def v(*xs):
+        a = np.array(xs + (0.0,) * (8 - len(xs)), dtype=np.float32)
+        return a / np.linalg.norm(a)
+    path = tmp_path / "voiceprint.npz"
+    vp = Voiceprint(same=0.5, other=0.3)
+    vp.owner = True
+    for k in range(3):
+        vp.add(-1 - k, v(1.0), -20.0)
+    vp.save(path)
+
+    alike = v(0.55, 0.83)                                    # a colleague: 0.55 with theirs, over the line
+    assert vp.judge(alike, None, 3000)["label"] == "caller"
+    vp.not_theirs(v(0.5, 0.86))                              # ... once heard saying words that were not for the agent
+    assert vp.judge(alike, None, 3000)["label"] == "other"
+    assert vp.judge(v(1.0, 0.3), None, 3000)["label"] == "caller"      # their own voice is still theirs
+    mine_today = v(0.8, 0.0, 0.6)
+    vp.learn(mine_today, 0.8)
+    vp.learn(v(0.52, 0.0, 0.85), 0.52)                       # not surely theirs: not kept
+    vp.save(path)
+
+    again = Voiceprint(same=0.5, other=0.3)
+    assert again.load(path) and len(again.others) == 1 and len(again.entries) == 4
+    assert again.judge(alike, None, 3000)["label"] == "other"
+    again.not_theirs(mine_today)                             # their own voice put down as someone else's by mistake
+    again.learn(v(0.82, 0.0, 0.57), 0.9)                     # ... is taken back by a sentence surely theirs
+    assert len(again.others) == 1

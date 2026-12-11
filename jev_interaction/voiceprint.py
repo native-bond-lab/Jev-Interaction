@@ -9,7 +9,9 @@ caller's mouth is at the microphone, the room is not.
 
 On the owner's own machine the print can be kept instead (`save`, `load`: the embeddings, never the audio). A kept print
 is the owner's from the first word: its entries are never pushed out by what a call hears, and a call teaches it only
-with a voice it already knows as theirs, so a colleague who talks first does not become the caller.
+with a voice it already knows as theirs, so a colleague who talks first does not become the caller. It goes on learning
+from one call to the next: a voice surely theirs is kept with it (`learn`), and so are the voices heard beside them
+that were not theirs (`not_theirs`), so that someone who sounds like them is told apart by which print is nearer.
 
 The verdict is evidence, not a switch: a clear stranger is not answered and does not stop the agent's line; a doubtful
 voice is treated as before. A thin print or a short clip can say "caller", never "someone else".
@@ -21,6 +23,10 @@ import os
 import numpy as np
 
 ENROLL_MAX = 12              # embeddings kept for the print (the oldest drop out)
+LEARN_MIN = 0.60             # a kept print keeps, from one call to the next, only a voice this surely theirs
+LEARNED = -1000              # ... under ids from here down (the sample's are -1, -2, ...)
+OTHERS_MAX = 24              # voices kept as known not to be theirs (the oldest drop out)
+OTHER_MARGIN = 0.05          # a voice is one of those when it is this much nearer one of them than the owner's print
 MIN_ENROLL = 2               # entries the print needs before any voice can be called someone else (one short sample
                              # once made the caller a stranger for the rest of a call)
 
@@ -34,6 +40,10 @@ class Voiceprint:
         self.mean: np.ndarray | None = None
         self.level: float | None = None
         self.owner = False                        # a kept print (load): entries below zero are theirs and stay
+        self.others: list[np.ndarray] = []        # voices heard beside the owner that were not theirs (kept print only):
+                                                  # a colleague who sounds like them is told apart by which is nearer
+        self.learned: list[np.ndarray] = []       # this call's voices surely theirs: kept with the print (save)
+        self.changed = False                      # something to keep that the file does not hold yet
 
     def add(self, uid: int, emb: np.ndarray, level: float | None) -> None:
         entries = [e for e in self.entries if e[0] != uid] + [(uid, emb, level)]
@@ -45,22 +55,48 @@ class Voiceprint:
         levels = [e[2] for e in self.entries if e[2] is not None]
         self.level = float(np.median(levels)) if levels else None
 
+    def learn(self, emb: np.ndarray, sim: float | None) -> None:
+        """A kept print grows with its owner: a voice surely theirs is kept for the calls after this one, and any
+        voice once put down as someone else's that it matches was theirs after all."""
+        if not self.owner or sim is None or sim < LEARN_MIN:
+            return
+        self.learned, self.changed = (self.learned + [emb])[-ENROLL_MAX:], True
+        self.others = [o for o in self.others if float(np.dot(o, emb)) < self.same]
+
+    def not_theirs(self, emb: np.ndarray) -> None:
+        """Words that were not for the agent, in a voice the print did not know as the owner's: someone beside them."""
+        if self.owner:
+            self.others, self.changed = (self.others + [emb])[-OTHERS_MAX:], True
+
     def clear(self) -> None:
         """Forget the caller's voice (the call has ended): nothing of it is kept anywhere."""
         self.entries, self.mean, self.level = [], None, None
+        self.others, self.learned, self.changed = [], [], False
 
     def save(self, path) -> None:
-        """Keep the sample's entries (those below zero) on this machine: embeddings and a level, never audio."""
-        mine = [e for e in self.entries if e[0] < 0]
-        with open(path, "wb") as f:
-            np.savez(f, emb=np.stack([e[1] for e in mine]), level=np.array([np.nan if e[2] is None else e[2] for e in mine]))
-        os.chmod(path, 0o600)
+        """Keep the print on this machine: the sample's entries, the voices since learned as surely theirs (the newest
+        ENROLL_MAX), and the voices known not to be theirs. Embeddings and a level, never audio."""
+        mine = [e for e in self.entries if LEARNED < e[0] < 0]
+        before = [e[1] for e in self.entries if e[0] <= LEARNED]
+        dim = mine[0][1].shape[0]
+
+        def stack(embs):
+            return np.stack(embs) if embs else np.zeros((0, dim), dtype=np.float32)
+        tmp = f"{path}.tmp"
+        with open(tmp, "wb") as f:
+            np.savez(f, emb=stack([e[1] for e in mine]), level=np.array([np.nan if e[2] is None else e[2] for e in mine]),
+                     learned=stack((before + self.learned)[-ENROLL_MAX:]), others=stack(self.others))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        self.changed = False
 
     def load(self, path) -> bool:
         """The owner's kept print, if there is one that reads: from here on the print is theirs (`owner`)."""
         try:
             with np.load(path) as data:
                 embs, levels = data["emb"], data["level"]
+                learned = data["learned"] if "learned" in data.files else []
+                others = data["others"] if "others" in data.files else []
         except (OSError, ValueError, KeyError):
             return False
         if len(embs) < MIN_ENROLL:
@@ -68,6 +104,9 @@ class Voiceprint:
         self.entries, self.owner = [], True
         for k, (emb, level) in enumerate(zip(embs, levels)):
             self.add(-1 - k, emb.astype(np.float32), None if np.isnan(level) else float(level))
+        for k, emb in enumerate(learned):
+            self.add(LEARNED - k, emb.astype(np.float32), None)
+        self.others, self.learned, self.changed = [o.astype(np.float32) for o in others], [], False
         return True
 
     def judge(self, emb: np.ndarray | None, level: float | None, audio_ms: int) -> dict:
@@ -76,8 +115,11 @@ class Voiceprint:
         sim = None if self.mean is None or emb is None else float(np.dot(self.mean, emb))
         far = self.level is not None and level is not None and level < self.level - self.far_db
         sure_enough = len(self.entries) >= MIN_ENROLL and audio_ms >= self.verdict_ms
+        near = max((float(np.dot(o, emb)) for o in self.others), default=None) if emb is not None else None
         if sim is None:
             label = "unknown"
+        elif near is not None and near >= self.same and near >= sim + OTHER_MARGIN and sim < LEARN_MIN:
+            label = "other"                       # nearer a voice known not to be theirs than their own print
         elif sim >= self.same:
             label = "caller"
         elif sure_enough and (sim <= self.other or (far and sim < (self.same + self.other) / 2)):

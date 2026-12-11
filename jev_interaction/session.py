@@ -319,7 +319,8 @@ class Session:
         except Exception as exc:  # noqa: BLE001 - audio teardown must not strand the rest of call cleanup
             self.rec.write("asr", what=f"close failed: {type(exc).__name__}: {str(exc)[:120]}")
         if self.embedder is not None:
-            self.voiceprint.clear()               # the caller's voice is kept for this call only
+            self._keep_print()
+            self.voiceprint.clear()               # beyond a kept print, the caller's voice is for this call only
             self.rec.write("voice_cleared")
         self.rec.write("end", ledger=[t.__dict__ for t in self.ledger.turns], timeline=self.ledger.timeline())
         self.rec.close()
@@ -1096,6 +1097,7 @@ class Session:
         if emb is None:
             emb = await self._embed(u)
         if emb is not None:
+            self.voiceprint.learn(emb, (u.who or {}).get("sim"))     # before it joins the mean it is measured against
             self.voiceprint.add(u.id, emb, u.level)
             self.rec.write("voice_enroll", utt=u.id, n=len(self.voiceprint.entries))
 
@@ -1161,11 +1163,26 @@ class Session:
                           "for them. Let them know in a few words when you next speak)")
         await self.send(type="voiceprint", state="kept")
 
+    def _keep_print(self) -> None:
+        """What a call learned of the owner's voice, and of the voices beside them, goes into the kept print."""
+        vp = self.voiceprint
+        if self.owner_print is None or not vp.owner or not vp.changed:
+            return
+        try:
+            vp.save(self.owner_print)
+            self.rec.write("voice_enroll", source="kept", learned=len(vp.learned), others=len(vp.others))
+        except (OSError, IndexError) as exc:
+            self.rec.write("voice_enroll", source="kept", error=f"{type(exc).__name__}: {str(exc)[:120]}")
+
     async def _not_for_me(self, why: str):
         """The words were someone else's: not answered, not added to the history; the line goes on."""
         text = self.utt.text if self.utt else ""
         self.rec.write("not_for_me", why=why, text=text, level=self.utt.level if self.utt else None)
         await self.send(type="decision", what="not_for_me", why=why, text=text)
+        who = (self.utt.who or {}) if self.utt else {}
+        if who.get("emb") is not None and who.get("label") != "caller" and self.utt.speech_ms >= self.cfg.voice_enroll_ms:
+            self.voiceprint.not_theirs(who["emb"])        # whoever it was is known the next time they speak
+            self._keep_print()
         if why in ("far", "voice"):
             self._hold_other_speaker()
         self.utt, self.judged = None, None

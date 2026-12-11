@@ -29,6 +29,15 @@ With a kept print, on a call server started for a harness:
 A short or doubtful voice ("unknown") is treated as if there were no print: whether those words were meant for it stays
 Jev's question (`elsewhere`, docs/tasks.md).
 
+## It keeps learning
+
+The print is not fixed at the first call. A sentence the agent answered in a voice that is surely yours (similarity 0.60
+or more) is kept with the print, the newest twelve, so it follows your voice as it is on other days and other
+microphones. And words that were not for the agent, in a voice it did not know as yours, are kept as a voice that is
+not yours (the newest 24): someone who sounds like you is then told apart by which is nearer, their voice or yours,
+where one line would not separate you. A voice put down as someone else's that later matches a sentence surely yours
+is dropped from that list. Still vectors only, never audio; `--forget` forgets all of it.
+
 ## The model and its lines
 
 `JEV_VOICEPRINT=sherpa` (the default where sherpa-onnx is installed and speechbrain is not): 3D-Speaker CAM++ for
