@@ -13,7 +13,7 @@ What is kept is `voiceprint.npz` in the home folder (`~/.jev-interaction/`): a f
 how loud it was. No audio is written anywhere. So start it the first time when the voice in the room is yours.
 
     jev-interaction voiceprint --forget      # forget it: the next call gets to know you again
-    jev-interaction voiceprint               # or record it yourself: talk for 12 seconds
+    jev-interaction voiceprint               # or record it yourself: talk until it has 12 seconds of your voice
 
 The speaker model's runtime comes with `pip install "jev-interaction[local]"` (sherpa-onnx, no torch).
 

@@ -92,9 +92,15 @@ def _voiceprint(a: argparse.Namespace) -> int:
     next(mic)
     capture = miniaudio.CaptureDevice(input_format=miniaudio.SampleFormat.SIGNED16, nchannels=1, sample_rate=16000,
                                       buffersize_msec=100, device_id=None)
-    print(f"Talk for {a.seconds:.0f} seconds, as you would to it: anything at all, in the languages you use. Go.", flush=True)
+    print(f"Talk as you would to it, anything at all, in the languages you use, until it has heard {a.seconds:.0f} "
+          "seconds of your voice (pauses do not count). Go.", flush=True)
     capture.start(mic)
-    time.sleep(a.seconds)
+    started, seconds = time.monotonic(), 0.0
+    while seconds < a.seconds and time.monotonic() - started < max(60.0, a.seconds * 5):
+        time.sleep(0.5)                           # it used to stop after twelve seconds by the clock: talking as people
+        seconds = voiced_parts(bytes(heard))[2]   # do, with pauses, that held five of voice, and nothing was kept
+        print(f"\r  {min(seconds, a.seconds):4.1f} / {a.seconds:.0f} s", end="", flush=True)
+    print()
     capture.close()
     parts, level, seconds = voiced_parts(bytes(heard))
     if seconds < 6 or frame_db(bytes(heard)) < -60:
