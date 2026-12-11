@@ -1349,3 +1349,40 @@ def test_bailian_asks_each_pace_against_the_plain_one_and_cuts_in_at_its_own_lin
     assert list(q["pace_eager__r"]["criteria"]) == ["no", "yes"]
     assert Q.pace_probs(B.merge({"pace_eager": {"probabilities": {"yes": 0.9, "no": 0.1}}}), list(paces), "normal")["eager"] > 0.5
     assert Config(judge_provider="bailian").policies["cut_in"].default == 0.2 and Config().policies["cut_in"].default == 0.5
+
+
+async def test_a_recognizer_restarted_in_place_gets_a_reader_for_its_fresh_stream():
+    s, _, _ = make({})
+
+    class RestartableASR:
+        error = None
+        finished = False
+
+        def __init__(self):
+            self.restarts, self.streams = 0, 0
+
+        async def restart(self):
+            self.restarts += 1
+
+        async def segments(self):
+            self.streams += 1
+            if self.streams == 1:
+                return                            # the first stream ends its results: the vendor closed it
+            await asyncio.Event().wait()
+            yield
+
+        async def close(self):
+            pass
+
+    asr = RestartableASR()
+    s.asr = asr
+    s._asr_segments_task = s._spawn(s._segments_loop(asr))
+    await asyncio.sleep(0.05)
+    assert s._asr_segments_task.done() and s.asr_needs_restart
+
+    s._asr_watch(time.monotonic())
+    await asyncio.sleep(0.05)
+
+    assert asr.restarts == 1 and asr.streams == 2
+    assert not s._asr_segments_task.done()
+    s._asr_segments_task.cancel()

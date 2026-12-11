@@ -174,13 +174,14 @@ export function apply(ctx) {
       }
       ws.onerror = () => resolve('the call server could not be reached')
       ws.onclose = () => {
-        if (s.ws !== ws) return
-        s.ws = null
-        // The call server can outlive this socket (a reload, a laptop waking up). While it is still up, rejoin:
-        // without it the engine has no model to talk with and the call is silent with no error anywhere.
+        if (s.ws === ws) s.ws = null
+        else if (s.ws || !s.on) return       // another socket has the hub, or the call never started: nothing to rejoin
+        // The call server can outlive this socket (a reload, a laptop waking up). While it is still up, rejoin, and
+        // keep trying: a rejoin that fails closes too and comes back here. Without the hub the engine has no model
+        // to talk with and the call is silent with no error anywhere.
         if (!s.server) return
         clearTimeout(s.hubRetry)
-        s.hubRetry = setTimeout(() => { if (s.server) join().catch(() => {}) }, 2000)
+        s.hubRetry = setTimeout(() => { if (s.server && !s.ws) join().catch(() => {}) }, 2000)
       }
       ws.onmessage = (m) => { try { fromHub(JSON.parse(m.data)) } catch { /* not ours to break on */ } }
     })
@@ -275,6 +276,7 @@ export function apply(ctx) {
   }
   function stop() {
     s.on = false
+    clearTimeout(s.hubRetry)
     for (const t of s.talks.values()) t.abort()
     try { s.ws?.close() } catch { /* closed already */ }
     s.ws = null

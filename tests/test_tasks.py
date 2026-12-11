@@ -805,3 +805,52 @@ async def test_without_echo_cancellation_its_own_line_coming_back_is_dropped_eve
     s.played_until = time.monotonic() - 10.0                               # long after: nothing of its own can be coming back
     await s.on_segment(Segment("七张，五张是截图。"))
     assert s.utt is not None
+
+
+async def test_words_like_a_status_question_are_the_models_to_answer_once_nothing_is_going_or_untold():
+    s, _, _, ex = make()
+    await s.start_task("agent", "check the deployment")
+    await settle()
+    ex.finish(1, "The deployment is healthy.")
+    await settle()
+    assert T.status_answer("现在进度怎么样？", s.tasks, "zh") is not None      # news not told yet: answered from the record
+    s.tasks[0].news = False
+
+    assert T.status_targets("帮我查一下部署的状态", s.tasks) == []
+    assert T.status_answer("帮我查一下部署的状态", s.tasks, "zh") is None
+
+
+async def test_a_result_already_told_stays_in_front_of_the_responder_and_an_untold_one_does_not():
+    s, _, _, ex = make()
+    await s.start_task("agent", "first")
+    await s.start_task("agent", "second")
+    await settle()
+    ex.finish(1, "First result.")
+    ex.finish(2, "Second result.")
+    await settle()
+    s.tasks[0].news = False                       # told; the second is still news
+    s.llm.out = ("It was the first one.",)
+
+    await s.respond("lead")
+
+    visible = "\n".join(str(message) for message in s.llm.seen[-1])
+    assert "First result." in visible
+    assert "Second result." not in visible
+
+
+async def test_a_report_heard_to_its_end_is_told_even_when_its_idle_arrives_after_a_newer_reply_began():
+    s, _, _, ex = make()
+    await s.start_task("agent", "check the deployment")
+    await settle()
+    ex.finish(1, "The deployment is healthy.")
+    await settle()
+    s.llm.out = ("The deployment is healthy.", "/reported 1")
+    await s.respond("task_back", task_ids={1})
+    gen = s.gen
+    await s.on_client({"type": "playback", "state": "playing", "gen": gen})
+    s.gen += 1                                    # a newer reply has begun; the earlier line is still on the speakers
+
+    await s.on_client({"type": "playback", "state": "idle", "gen": gen})
+
+    assert not s.tasks[0].news
+    assert gen not in s.pending_task_reports

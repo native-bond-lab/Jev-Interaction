@@ -287,10 +287,9 @@ def status_targets(words: str, tasks: list[Task]) -> list[Task]:
     """The tasks a clear status question can refer to: open work or news not yet carried to the user."""
     if not _STATUS_QUESTION.search(words or ""):
         return []
-    current = [task for task in tasks if task.open or task.news]
-    if not current and tasks:
-        current = tasks[-1:]
-    return current[-3:]
+    # Nothing going and nothing untold: the words are about something else ("the status of the deploy"), and the
+    # reply is the model's to write, with the told results in front of it.
+    return [task for task in tasks if task.open or task.news][-3:]
 
 
 def status_answer(words: str, tasks: list[Task], language: str = "en") -> str | None:

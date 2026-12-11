@@ -432,7 +432,16 @@ class Session:
         if msg.get("type") == "playback":
             playback_gen = msg.get("gen")
             if playback_gen is not None and playback_gen != self.gen:
-                return                            # a late idle from a stopped reply cannot clear a new reply
+                # A late report from a reply that is no longer the current one cannot clear the new reply. What it
+                # says of its own task report still counts: heard to its end, the result has been told.
+                earlier = self.pending_task_reports.get(playback_gen)
+                if earlier is not None and msg.get("state") == "playing":
+                    earlier["played"] = True
+                elif earlier is not None and msg.get("state") == "idle":
+                    self.pending_task_reports.pop(playback_gen, None)
+                    if msg.get("complete") is not False and earlier["played"]:
+                        self._mark_task_news_reported(playback_gen, earlier["snapshots"])
+                return
             state = self.called_response
             if state is not None and state.get("gen") == self.gen:
                 if msg.get("state") == "playing" and state.get("started_at") is None:
@@ -1134,6 +1143,9 @@ class Session:
                     error = getattr(self.asr, "error", None)
                     if error is not None:
                         raise RuntimeError(f"recognizer restart reported an error: {error}")
+                    reader = self._asr_segments_task
+                    if reader is not None and reader.done():   # the old stream ended its results: the fresh one needs a reader
+                        self._asr_segments_task = self._spawn(self._segments_loop(self.asr))
                 self.asr_stream_at = self.asr_at = time.monotonic()
                 self.voice_since_result = self.voice_since_final = 0.0
                 self.asr_needs_restart = False
@@ -1549,6 +1561,9 @@ class Session:
         news = [t for t in self.tasks if t.news and (task_ids is None or t.id in task_ids)]
         waiting_news = {t.id: (t.status, t.result) for t in news if t.status == T.WAITING}
         result_ids = {t.id for t in news if t.status != T.RUNNING} if kind == "task_back" else set()
+        # A result already told stays in what the responder reads, so a later question about it can be answered. One
+        # not told yet is kept back until its own report: said in passing, it would be told again as news.
+        told_ids = {t.id for t in self.tasks if not t.open and not t.news}
         response_state["reportable"] = result_ids | set(status_news)
         line = self.data_line(kind, quiet_s, who=who, news=kind == "task_back", task_ids=task_ids)
         if self.utt is not None and event.answers_user:
@@ -1566,7 +1581,7 @@ class Session:
         else:
             self.ledger.user("", line, who=self.p.short).at = self.ledger.clock()   # no words of theirs: the line she was given
         messages = [{"role": "system", "content": self.system},
-                    *self.ledger.messages(self.p.short, task_results=result_ids)]
+                    *self.ledger.messages(self.p.short, task_results=result_ids | told_ids)]
         turn = self.ledger.agent("", who=self.p.short)
         self.replies[gen] = turn
         self.rec.write("respond", gen=gen, kind=kind, data_line=line)
