@@ -372,10 +372,16 @@ class LocalCall:
     WS_CLOSE_TIMEOUT_S = 2.0
 
     async def _capture(self, miniaudio, frames: asyncio.Queue, device_id, loop) -> None:
-        """Keep the selected input device flowing; silence from the device is distinct from ASR keepalive silence."""
+        """Keep the selected input device flowing; silence from the device is distinct from ASR keepalive silence.
+
+        A system input that gives nothing but zeros (earphones in their case, a phone's microphone picked by the system)
+        made a call that greeted and then heard nothing for as long as it ran. With no microphone named, three seconds of
+        pure zeros move it to the next input, once round the list; the first that carries anything is kept."""
+        tried, others = 0, None
         while True:
             capture = None
             mic = None
+            live = [False]
             try:
                 self.echo_reference.reset()
                 self.rec.write("local_call", what="AEC reference reset", reason="capture stream opening")
@@ -383,10 +389,12 @@ class LocalCall:
                     input_format=miniaudio.SampleFormat.SIGNED16, nchannels=1, sample_rate=16000,
                     buffersize_msec=100, device_id=device_id)
 
-                def microphone():
+                def microphone(live=live):
                     while True:
                         data = yield
                         self._last_capture_at = time.monotonic()
+                        if not live[0] and bytes(data).strip(b"\x00"):
+                            live[0] = True
                         loop.call_soon_threadsafe(frames.put_nowait, bytes(data))
 
                 mic = microphone()
@@ -394,8 +402,19 @@ class LocalCall:
                 self._last_capture_at = time.monotonic()
                 capture.start(mic)
                 self.rec.write("local_call", what="capture started", device_id=device_id)
+                opened = time.monotonic()
                 while True:
                     await asyncio.sleep(self.CAPTURE_CHECK_S)
+                    if not live[0] and time.monotonic() - opened >= 3.0 and not os.getenv("JEV_LOCAL_MIC"):
+                        if others is None:
+                            others = [d for d in miniaudio.Devices().get_captures()]
+                        if tried < len(others):
+                            device_id, name = others[tried]["id"], others[tried]["name"]
+                            tried += 1
+                            self.rec.write("local_call", what="microphone gives pure silence; trying another", next=name)
+                            print(f"The microphone gives pure silence: trying {name}", flush=True)
+                            break
+                        opened = float("inf")     # once round the list: it stays where it is
                     idle = time.monotonic() - self._last_capture_at
                     if idle >= self.CAPTURE_IDLE_S:
                         self.rec.write("local_call", what="capture stalled; restarting",
