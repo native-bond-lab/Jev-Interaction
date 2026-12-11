@@ -10,7 +10,8 @@ import json
 import os
 from urllib.parse import urlparse
 
-import httpx
+from .base import first_sentence
+from .http import client
 
 
 def no_reasoning(base_url: str) -> dict:
@@ -34,31 +35,41 @@ class OpenAICompatResponder:
             raise ValueError("set LLM_BASE_URL and LLM_MODEL (any OpenAI-compatible endpoint and one of its models)")
         self.temperature = temperature if temperature is not None else float(os.getenv("LLM_TEMPERATURE", "0.7"))
         self.extra = {**no_reasoning(self.base_url), **json.loads(os.getenv("LLM_EXTRA_BODY", "") or "{}")}
+        self._http = client("LLM_PROXY")          # kept open: every reply would otherwise pay a handshake (http.py)
+
+    async def aclose(self):
+        await self._http.aclose()
 
     async def lines(self, messages, max_tokens=160):
         body = {"model": self.model, "messages": messages, "stream": True, "max_tokens": max_tokens, "temperature": self.temperature}
-        buf = ""
-        async with httpx.AsyncClient(timeout=30) as http:
-            for attempt in (0, 1):
-                async with http.stream("POST", f"{self.base_url}/chat/completions", headers={"Authorization": f"Bearer {self.key}"},
-                                       json={**body, **self.extra}) as r:
-                    if r.status_code == 400 and self.extra and attempt == 0:
-                        # this model has no such switch (grok-4.5+ always reason, non-reasoning models take no
-                        # reasoning parameter): drop the extras for the rest of the call and ask again
-                        await r.aread()
-                        self.extra = {}
+        buf, early = "", True
+        http = self._http
+        for attempt in (0, 1):
+            async with http.stream("POST", f"{self.base_url}/chat/completions", headers={"Authorization": f"Bearer {self.key}"},
+                                   json={**body, **self.extra}) as r:
+                if r.status_code == 400 and self.extra and attempt == 0:
+                    # this model has no such switch (grok-4.5+ always reason, non-reasoning models take no
+                    # reasoning parameter): drop the extras for the rest of the call and ask again
+                    await r.aread()
+                    self.extra = {}
+                    continue
+                r.raise_for_status()
+                async for raw in r.aiter_lines():
+                    if not raw.startswith("data: ") or raw == "data: [DONE]":
                         continue
-                    r.raise_for_status()
-                    async for raw in r.aiter_lines():
-                        if not raw.startswith("data: ") or raw == "data: [DONE]":
-                            continue
-                        choices = json.loads(raw[6:]).get("choices") or []
-                        delta = (choices[0].get("delta") or {}).get("content") or "" if choices else ""
-                        buf += delta
-                        while "\n" in buf:
-                            line, buf = buf.split("\n", 1)
-                            if line.strip():
-                                yield line.strip()
-                    break
+                    choices = json.loads(raw[6:]).get("choices") or []
+                    delta = (choices[0].get("delta") or {}).get("content") or "" if choices else ""
+                    buf += delta
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        if line.strip():
+                            early = False
+                            yield line.strip()
+                    cut = first_sentence(buf) if early else None
+                    if cut:                               # the first sentence goes to the voice while the rest is written
+                        early = False
+                        yield buf[:cut].strip()
+                        buf = buf[cut:]
+                break
         if buf.strip():
             yield buf.strip()

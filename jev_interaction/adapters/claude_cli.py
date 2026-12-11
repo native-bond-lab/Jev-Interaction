@@ -18,6 +18,8 @@ import json
 import os
 from collections.abc import Sequence
 
+from .base import first_sentence
+
 # The command line is a coding agent's: its model does not know, unless told, that here nothing it writes is read. Seen
 # on a real call (11-23): a line of its own planning, in English, went out to the voice.
 SPOKEN = ("\n\nEverything you write here is said aloud to the user by a voice, word for word as you write it (a line that "
@@ -95,7 +97,7 @@ class ClaudeCodeResponder:
                                               ensure_ascii=False) + "\n").encode())
             await self.proc.stdin.drain()
             self.owed += 1
-            buf, streamed = "", False
+            buf, streamed, early = "", False, True
             while True:
                 e = await self._read()
                 if e is None:
@@ -115,6 +117,12 @@ class ClaudeCodeResponder:
                 while "\n" in buf:
                     line, buf = buf.split("\n", 1)
                     if line.strip():
+                        early = False
                         yield line.strip()
+                cut = first_sentence(buf) if early else None
+                if cut:                               # the first sentence goes to the voice while the rest is written
+                    early = False
+                    yield buf[:cut].strip()
+                    buf = buf[cut:]
             if buf.strip():
                 yield buf.strip()

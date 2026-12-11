@@ -297,6 +297,8 @@ class Hub:
         elif kind == "turn_start":
             await self._turn_start(link, e.get("text") or "", bool(e.get("ours")))
         elif kind == "turn_end":
+            self._seen(link, "could not go on: " + _short(e["error"], 200) if e.get("error")
+                       else f'finished and wrote: "{_short(e.get("text") or "", 500)}"', pause=True)
             self._turn_end(link, e.get("text") or "", e.get("error") or "")
             if link.jobs:
                 await link.jobs[0].tell.activity_done(failed=bool(e.get("error")))
@@ -308,9 +310,13 @@ class Hub:
                 elif e.get("text"):
                     await link.jobs[0].tell.activity(e["text"])
         elif kind == "update":
+            if isinstance(e.get("text"), str):
+                self._seen(link, f'wrote: "{_short(e["text"], 300)}"')
             if link.busy and link.jobs and link.jobs[0].skip == 0 and isinstance(e.get("text"), str):
                 await link.jobs[0].tell.update(e["text"])
         elif kind == "tool_done":
+            if e.get("failed"):
+                self._seen(link, "a step failed")
             self._asks_over(link)
             if link.jobs:
                 await link.jobs[0].tell.activity_done(failed=bool(e.get("failed")))
@@ -326,6 +332,11 @@ class Hub:
         link.busy = link.reports = True
         if ours or any(p and p in text for p in self.pushed) or link.jobs:
             return                                # the voice asked for it: it has its task already
+        voice = self.voice()
+        if voice is not None:
+            voice.typed()                         # they are at the keyboard: the voice keeps out of the way
+            if text:
+                voice.observe(f'they typed to {link.harness}: "{_short(text, 300)}"')
         link.turn = token = object()              # the user typed it there: taken up if it is still going later
         asyncio.get_running_loop().create_task(self._adopt_later(link, token, text))
 
@@ -346,6 +357,13 @@ class Hub:
             if link.jobs:
                 break
             await asyncio.sleep(0)
+
+    def _seen(self, link: Link, what: str, *, pause: bool = False) -> None:
+        """Work the user started themself in the harness, told to the voice as it happens (Session.observe). A turn the
+        voice has a task for is told through that task instead."""
+        voice = self.voice()
+        if voice is not None and not link.jobs:
+            voice.observe(f"{link.harness} {what}", pause=pause)
 
     def _turn_end(self, link: Link, text: str, error: str = "") -> None:
         link.busy, link.reports, link.turn = False, True, None

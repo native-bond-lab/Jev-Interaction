@@ -10,8 +10,6 @@ from __future__ import annotations
 import json
 import os
 
-import httpx
-
 JEV_URL = os.getenv("JEV_URL") or "https://api.typesafe.ai/v1/systemone"   # an empty JEV_URL= line means the default
 
 
@@ -29,8 +27,12 @@ class JevClient:
         if not isinstance(self.headers, dict):
             raise ValueError('JEV_HEADERS must be a JSON object, e.g. {"x-some-header": "true"}')
         # No system proxy: on a machine with Clash or the like, the judge went through it and never connected, and the
-        # call went silent with no other sign. This is a direct HTTPS call to a fixed address.
-        self._http = httpx.AsyncClient(timeout=timeout, trust_env=False)
+        # call went silent with no other sign. This is a direct HTTPS call to a fixed address, unless a proxy is named
+        # for it (JEV_PROXY, e.g. http://127.0.0.1:1087): where the judge cannot be reached directly, that one is used.
+        # The connection is kept well past a pause in the talk: reopened after five idle seconds, the question that
+        # ends a long turn of the user's paid a handshake, over a second through a proxy (adapters/http.py).
+        from ..adapters.http import client
+        self._http = client("JEV_PROXY", timeout=timeout, system_default=False)
 
     async def ask(self, questions: dict, state: str | dict) -> dict:
         """{name: {"choice": str, "probabilities": {choice: p}}} for every question asked."""

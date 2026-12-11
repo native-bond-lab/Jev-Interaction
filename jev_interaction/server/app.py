@@ -440,7 +440,12 @@ async def call(ws: WebSocket):
                         turn_question=os.getenv("JEV_TURN_QUESTION") or "engine",
                         judge_provider=os.getenv("JEV_PROVIDER") or "jev", sound_rule=os.getenv("JEV_SOUND_RULE") or "and")
     if HUB is not None:
-        cfg.sleep_when_idle = True            # it stays on the desk all day: quiet means asleep, never a hang-up
+        cfg.sleep_when_idle = True            # it stays beside them all day: quiet means present and silent, never a
+        if not (os.getenv("JEV_SLEEP_AFTER_S") or "").strip():   # hang-up, and it steps back soon after the talk stops
+            cfg.sleep_after_s = 20.0
+        cfg.listen_facts = True
+        cfg.user_clock = os.getenv("JEV_USER_CLOCK", "local").strip()
+        cfg.floor_facts = os.getenv("JEV_FLOOR", "facts").strip().lower() != "actions"   # as our product asks it
     if LOCAL:
         cfg.echo_tail_s, cfg.echo_same = 3.0, 0.7    # the computer's own speakers and microphone: nothing cancels the echo
     synth = make_synthesizer(profile, pid)
@@ -468,6 +473,7 @@ async def call(ws: WebSocket):
         session = Session(profile, send=send, judge=judge, recognizer=make_recognizer(language),
                           responder=registry.create("llm"), vad=best_vad(), config=cfg, cast=cast, embedder=EMBEDDER, sound=SOUND,
                           executors={HUB.kind: HUB.executor()} if HUB is not None else None,
+                          owner_print=paths.home() / "voiceprint.npz" if HUB is not None else None,   # theirs, kept here
                           recorder=Recorder(paths.runs_dir() / f"call-{time.strftime('%Y%m%d-%H%M%S')}.jsonl" if RECORD else None))
         session.recognizer_factory = lambda: make_recognizer(language)
         if voice and EMBEDDER is not None:

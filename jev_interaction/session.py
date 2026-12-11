@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import json
 import os
 import random
 import re
@@ -37,6 +38,7 @@ from . import tasks as T
 from .adapters.base import VAD, Recognizer, Responder, Segment
 from .config import Config, Pace, barge_stop_after_ms
 from .decisions import DECISIONS, Decision
+from .decisions import remark as session_remark
 from .decisions import report as task_report
 from .judge import JevClient
 from .judge.client import probs as P
@@ -45,7 +47,7 @@ from .ledger import Ledger, Turn
 from .profile import Profile
 from .recorder import Recorder
 from .utterance import Utterance, frame_db, is_far
-from .voiceprint import MIN_ENROLL, Voiceprint
+from .voiceprint import MIN_ENROLL, Voiceprint, voiced_parts
 
 SYSTEM_TEMPLATE = (__import__("pathlib").Path(__file__).parent / "prompts" / "system.md").read_text(encoding="utf-8")
 
@@ -138,7 +140,7 @@ class Session:
     def __init__(self, profile: Profile, *, send: Callable[[dict], Awaitable[None]], judge: JevClient, recognizer: Recognizer,
                  responder: Responder, vad: VAD, config: Config | None = None, recorder: Recorder | None = None,
                  system_template: str = SYSTEM_TEMPLATE, speech: str | None = None, cast: dict[str, Profile] | None = None,
-                 embedder=None, sound=None, executors: dict[str, T.Executor] | None = None):
+                 embedder=None, sound=None, executors: dict[str, T.Executor] | None = None, owner_print=None):
         self.p, self.cfg, self.send_event = profile, config or Config(), send
         self.safe_words = configured_safe_words(self.cfg)
         self.quiet_words = configured_quiet_words()
@@ -174,7 +176,10 @@ class Session:
             speech = registry.speech_prompt()
         self.executors = dict(executors or {})   # kind -> who does that kind of background task (tasks.py)
         work = "\n\n" + T.prompt(self.executors) if self.executors else ""     # a call with no tasks reads the prompt as before
-        self._system = lambda p: system_template.format(name=p.name, profile=p.prompt or p.task, speech=speech) + work
+        self.owner_name = ""                     # what the person whose machine this is asked to be called (_learn_name)
+        self._system = lambda p: (system_template.format(name=p.name, profile=p.prompt or p.task, speech=speech) + work
+                                  + (f"\n\nThe person you are beside asked to be called {self.owner_name}."
+                                     if self.owner_name else ""))
         self.system = self._system(profile)
         self.policies = {**Config().policies, **self.cfg.policies, **profile.policies}   # a task type may bring its own;
         # a Config(policies=...) written before a decision existed keeps that decision's default
@@ -188,6 +193,13 @@ class Session:
         self.silence_ms = 0
         self.judged: dict | None = None          # the latest turn answer for the open utterance
         self.speaking = False                    # the client is playing a line of the agent's
+        # From our product's engine. After the safe word nothing is said of its own accord until they speak again
+        # (safe_hold), and the words still coming in its wake are not a turn (SAFE_TAIL_S). A line that took the floor
+        # back, or jumped in, is not itself taken back or jumped (moved_gen); one cut-in to an utterance (cut_utt), and
+        # MOVE_COOLDOWN_S between two such moves: in a pushy pace it could chain them over the user.
+        self.safe_hold, self.safe_at = False, 0.0
+        self.moved_gen, self.cut_utt, self.last_move = -1, -1, 0.0
+        self.last_over = None                     # (turn, when): their words over the end of a line (_answer_tail_words)
         self.speaking_until = 0.0                # when the lines already sent must be over by, however the client reports
         self.voice_since_result = 0.0            # ms of voice heard since the recognizer last produced anything
         self.voice_since_final = 0.0             # voiced time since the last final, including across partial results
@@ -208,7 +220,27 @@ class Session:
         self.listen_gap = self.cfg.listen_gap_s  # to the next sound that could be left out; moved after each one
         self.caller_levels: list[float] = []   # loudness of the utterances answered as the caller's (Config.far_db)
         self.embedder = embedder                # speaker embeddings for the caller's voiceprint; None: no voiceprint
-        self.voiceprint = Voiceprint(self.cfg.voice_same, self.cfg.voice_other, self.cfg.far_db or 10.0, self.cfg.voice_verdict_ms)
+        # each speaker model has its own cosines: one that names its lines (adapters/sherpa_speaker.py) is read by them
+        self.voiceprint = Voiceprint(getattr(embedder, "same", None) or self.cfg.voice_same,
+                                     getattr(embedder, "other", None) or self.cfg.voice_other,
+                                     self.cfg.far_db or 10.0, self.cfg.voice_verdict_ms)
+        # owner_print: the file of the owner's kept print (their own machine). With one, the voice is known from the
+        # first word, and a sound that is clearly not theirs does not wake a quiet session (_doze)
+        # No kept print yet: the first call is where they meet. It asks them to talk for a moment (start), and what they
+        # then say to it becomes the kept print (_meet): no command to run, nothing to read aloud.
+        self.owner_print = owner_print if embedder is not None else None
+        self.meeting = self.owner_print is not None and not self.voiceprint.load(self.owner_print)
+        self.meeting_audio = bytearray()
+        self.owner_file = self.owner_print.with_name("owner.json") if self.owner_print is not None else None
+        self.name_asks = 0                       # how many of their lines were read for what to call them
+        if self.owner_file is not None and self.owner_file.exists():
+            try:
+                self.owner_name = str(json.loads(self.owner_file.read_text(encoding="utf-8")).get("name") or "")[:40]
+            except (OSError, ValueError):
+                self.owner_name = ""
+            self.system = self._system(self.p)
+        self._owner_checked: set[int] = set()    # utterances whose voice over the line was already checked (_stop_for_owner)
+        self.wake_wait_ms = 0                    # asleep with a kept print: audio heard since enough voice to wake
         self.other_speaker_active = False
         self.other_speaker_quiet_ms = 0
         self.other_speaker_probe = bytearray()
@@ -228,6 +260,16 @@ class Session:
         self.preroll = bytearray()               # asleep: the last of the audio, heard on waking
         self.wake_ms = 0                         # asleep: voice in a row so far
         self.woke = ""                           # what last woke it ("voice", "task", "client", "speak"); "" once words came
+        # Beside the user all day (Config.sleep_when_idle), "asleep" is how it stays present and quiet: it hears a
+        # voice at once and answers what is said to it. These follow one stretch of talk, from waking to stepping back.
+        self.from_beside = False                 # the open words came while it was beside them: are they for it at all?
+        self.stretch_turns = 0                   # the user's turns since it last stepped back
+        self.settled = False                     # it has said its few words on stepping back and waits to go quiet
+        self.typed_at = 0.0                      # when they last typed to the harness instead of speaking
+        self.seen: list[str] = []                # what happened in the session they work in, not yet spoken of
+        self.remark_due = False                  # that session reached a pause: is any of it worth a word?
+        self.remark_at = 0.0                     # nothing of its own accord about the session before this
+        self.remarks_unanswered = 0              # such words in a row they let pass
         self.busy: set[str] = set()              # decisions with a question out to Jev right now
         self._tasks: set[asyncio.Task] = set()
         self.closed = False
@@ -246,6 +288,14 @@ class Session:
         self._spawn(self._tick_loop())
         self._reset_quiet()
         if greet:
+            if self.meeting:
+                self.ledger.event("(this is the first time the two of you meet, so you introduce yourselves as people do: "
+                                  "say who you are and what you are here for, and ask what to call them. You do not know "
+                                  "their voice yet either: have them talk to you for a little while, about themselves or "
+                                  "anything, so that you can tell their voice from other people's in the room)")
+            elif self.owner_file is not None and not self.owner_name:
+                self.ledger.event("(you know their voice, and you never learned what to call them: tell them your name "
+                                  "and ask theirs when you greet them)")
             await self.respond("pickup")
 
     async def close(self):
@@ -276,7 +326,8 @@ class Session:
         except Exception as exc:  # noqa: BLE001 - audio teardown must not strand the rest of call cleanup
             self.rec.write("asr", what=f"close failed: {type(exc).__name__}: {str(exc)[:120]}")
         if self.embedder is not None:
-            self.voiceprint.clear()               # the caller's voice is kept for this call only
+            self._keep_print()
+            self.voiceprint.clear()               # beyond a kept print, the caller's voice is for this call only
             self.rec.write("voice_cleared")
         self.rec.write("end", ledger=[t.__dict__ for t in self.ledger.turns], timeline=self.ledger.timeline())
         self.rec.close()
@@ -328,8 +379,6 @@ class Session:
 
         This used to `await asr.send(pcm)` right here, inside the socket's read loop: a pushy recognizer socket stalled the
         loop, the client's sends stalled behind it, and the microphone went silent in bursts (heartbeats of 50, 3, 0)."""
-        if self.asr_restarting:
-            return
         if self._asr_in is None:
             self._asr_in = asyncio.Queue(maxsize=400)
             self._asr_task = asyncio.create_task(self._feed_asr())
@@ -350,8 +399,8 @@ class Session:
                     self.rec.write("asr", what="keepalive silence frame")
             if pcm is None:
                 return
-            if self.asr_restarting:
-                continue
+            while self.asr_restarting and not self.closed:    # what they say while the stream is rebuilt is kept and
+                await asyncio.sleep(0.05)                     # sent to the new one (it used to be thrown away)
             generation = self._asr_generation
             try:
                 async with self._asr_send_lock:
@@ -477,7 +526,8 @@ class Session:
             if self.speaking:
                 # Even the client's own "playing" gets a deadline: a player that reports playing and then wedges must not
                 # hold the call for minutes.
-                self.speaking_until = time.monotonic() + 20.0
+                self.speaking_until = max(self.speaking_until, time.monotonic() + 20.0)   # never sooner than the
+                                                  # lines already sent need: a long reply was called over while it played
             if not self.speaking:
                 self.ledger.agent_ended(but=self.replies.get(self.gen) if self.generating else None)
             if not self.speaking and not self.generating:
@@ -485,12 +535,15 @@ class Session:
                 if self.last_kind not in self.UNPROMPTED:
                     self.rest_since = self.idle_since
                 self._reset_quiet()
+                self._answer_tail_words()
                 if self.hanging_up:
                     await self.send(type="hangup")
         elif msg.get("type") == "sleep":          # the client puts it to sleep (a key, a click on the pet) ...
             await self.sleep("client")
         elif msg.get("type") == "wake":           # ... or wakes it
             await self.wake("client")
+        elif msg.get("type") == "typing":         # they are writing to it instead of speaking
+            self.typed()
         elif msg.get("type") == "heard":
             heard = (msg.get("text") or "").strip()
             turn = self.replies.get(msg.get("gen"))
@@ -510,6 +563,21 @@ class Session:
             return
         turn.unheard = whole[len(heard):].strip() if whole.startswith(heard) else ""
         turn.text, turn.cut = heard, True
+
+    async def _told_check(self, gen: int, line: str, unmarked: dict[int, tuple[str, str]]) -> None:
+        """The line just said had results in front of it that it did not mark as told: whether it told them is read off
+        the line by Jev. One that was told waits for the line to be heard, like a marked one; a judge that fails leaves
+        it as news, and it comes up again."""
+        for task_id, snapshot in unmarked.items():
+            answers = await self._ask("task_told", task_report.told_question(),
+                                      {"agent_line": line, "task_result": snapshot[1][:self.cfg.task_result_chars]})
+            if self.closed or not task_report.was_told(answers):
+                continue
+            waiting = self.pending_task_reports.get(gen)
+            if waiting is not None:               # still playing: told once it has been heard to its end
+                waiting["snapshots"][task_id] = snapshot
+            else:
+                self._mark_task_news_reported(gen, {task_id: snapshot})
 
     def _mark_task_news_reported(self, gen: int, snapshots: dict[int, tuple[str, str]]) -> None:
         for task_id, snapshot in snapshots.items():
@@ -554,6 +622,9 @@ class Session:
         self.asr_at = time.monotonic()
         if seg.final:
             self.asr_final_at = self.asr_at
+        if self._already_answering(text):         # the recognizer saying again what the reply now being written answers
+            self.rec.write("asr", what="repeats the words being answered: not a new turn", text=text[:80], final=seg.final)
+            return
         if self.other_speaker_active or (self.utt is not None and
                                          (self.utt.who or {}).get("label") == "other"):
             self.other_speaker_last_segment = (time.monotonic(), seg)
@@ -573,9 +644,15 @@ class Session:
             if seg.final:
                 self.rec.write("echo", text=text)   # the agent's own line, back through the microphone: nobody said it
             return
-        if seg.final and any(says(text, w) for w in self.safe_words):
-            await self.safe_word(text)
-            return
+        if (seg.final or self.utt is not None) and any(says(text, w) for w in self.safe_words):
+            if time.monotonic() - self.safe_at >= self.SAFE_TAIL_S:    # heard in the words so far: it does not wait for
+                await self.safe_word(text)                             # the sentence to close; the same one again is not
+            return                                                     # a second
+        if seg.final and self.safe_hold:
+            if time.monotonic() - self.safe_at < self.SAFE_TAIL_S:
+                self.rec.write("safe_tail", text=text)                 # the rest of what they were saying: not a turn
+                return
+            self.safe_hold = False                                     # they speak again: the call goes on
         if seg.final:                             # quiet mode: they asked for it, and they end it by talking to us again
             self.quiet_at_open_hint = self.quiet_mode()   # remembered before their words end the quiet
             self.quiet_at_open = self.quiet_at_open_hint   # VAD may have opened this utterance before its final words
@@ -629,7 +706,15 @@ class Session:
         u = self.utt
         if self._called_floor_protected():
             return
-        if u is not None and self.speaking and not self.stopping and u.over_ms >= barge_stop_after_ms():
+        if (u is not None and self.speaking and not self.stopping and self._beside_owner()
+                and 0 < self.cfg.beside_stop_ms <= u.over_ms < barge_stop_after_ms()):
+            if not self._someone_else() and u.id not in self._owner_checked:
+                self._owner_checked.add(u.id)
+                self._spawn(self._stop_for_owner(u, self.gen))
+            return
+        if (u is not None and self.speaking and not self.stopping and u.over_ms >= barge_stop_after_ms()
+                and not self.cfg.floor_facts):    # asked as facts (as our product does), no clock stops the line: Jev's
+                                                  # answer about their words does
             if self._someone_else():
                 return
             if (self._voice_filter_available()
@@ -767,6 +852,10 @@ class Session:
             label = (u.who or {}).get("label")
             if label in ("caller", "other"):
                 return
+            if label == "unknown" and self.silence_ms >= 300 and not continue_until_verdict:
+                return                            # they have stopped: there is no more of the voice to hear, and another
+                                                  # look says the same. Waiting for one put 1.25 s on every answer of a
+                                                  # call whose print was thin
             now = time.monotonic()
             if label == "unknown" and unknown_at is None:
                 unknown_at = now
@@ -776,6 +865,33 @@ class Session:
             if u.speech_ms < mark and self.silence_ms >= 300:
                 return
             await asyncio.sleep(0.02)
+
+    def _beside_owner(self) -> bool:
+        """On its owner's machine, with their kept print: whose voice it is can be told in a moment."""
+        return self.cfg.sleep_when_idle and self.voiceprint.owner and self._voice_filter_available()
+
+    async def _stop_for_owner(self, u: Utterance, gen: int) -> None:
+        """Beside its owner, their voice over its line is enough to stop: it does not wait for the words, or for the
+        floor question (a person at the next desk who says "stop" is not telling a story's listener to carry on). The
+        voice is checked against the kept print first, on what there is of it; only a voice that is clearly someone
+        else's leaves the line playing. One check per utterance: after it, the usual ways decide."""
+        try:
+            emb = await asyncio.to_thread(self.embedder.embed, bytes(u.audio))
+        except Exception:  # noqa: BLE001 - a model that fails is no reason to talk over them
+            emb = None
+        if emb is None:                           # too little of the voice yet to tell whose: look again as more comes
+            self._owner_checked.discard(u.id)
+            return
+        who = self.voiceprint.judge(emb, u.level, self.cfg.voice_verdict_ms)
+        self.rec.write("voice", what="over the line", utt=u.id, label=who["label"], sim=who["sim"], over_ms=u.over_ms)
+        if who["label"] == "other":
+            u.who = {**who, "emb": emb}
+            return
+        if self.utt is not u or self.gen != gen or not self.speaking or self.stopping:
+            return
+        self.rec.write("barge_in", over_ms=u.over_ms, gen=self.gen, voice=who["label"])
+        self.stopping = True
+        await self._stop_line()
 
     async def _wait_then_barge(self, u: Utterance, gen: int) -> None:
         try:
@@ -841,6 +957,8 @@ class Session:
                              over=self.speaking and not self._response_waiting_for_playback())
         self.judged = None
         self.silence_ms = 0
+        if self.sound is not None:                # the sound model reads this utterance, not the turn before it, a long
+            del self.audio_tail[:-(self.cfg.sample_rate * 2 * 300 // 1000)]   # silence or the agent's own voice
         self.quiet_at_open = getattr(self, "quiet_at_open_hint", False)   # silent under an order: they are back
 
     # ------------------------------------------------------------------ pace
@@ -870,7 +988,20 @@ class Session:
 
     # ------------------------------------------------------------------ not said to me (tested knobs, off by default)
     def _offer_elsewhere(self) -> bool:
-        return self.cfg.not_for_me and self.user_turns >= 1      # the call's first words are the caller's
+        # the call's first words are the caller's. Beside them all day it sits in a room: they turn to a colleague, take
+        # a call, and other people talk nearby, in the middle of a conversation as much as out of a quiet
+        return (self.cfg.not_for_me or self.cfg.sleep_when_idle) and self.user_turns >= 1
+
+    def said_elsewhere(self, answers: dict) -> bool:
+        """Jev's answer to who the words are for (questions.addressed): someone else, and sure of it."""
+        from .judge.client import probs
+        return self._offer_elsewhere() and probs(answers, "addressed").get("someone_else", 0.0) >= self.cfg.elsewhere_min
+
+    def voice_reading(self) -> str:
+        """What the voiceprint says of the voice now speaking, for Jev to weigh with the words; "" when it says nothing."""
+        label = (self.utt.who or {}).get("label") if self.utt is not None else None
+        return {"caller": "it matches the user's own voice", "other": "it is not the user's voice: someone else nearby",
+                "unknown": "not enough of it yet to tell whose voice it is"}.get(label, "")
 
     def _far(self) -> bool:
         """This voice is Config.far_db or more under the caller's answered words: someone farther from the phone."""
@@ -960,20 +1091,12 @@ class Session:
             waited += 0.2
         if not self.embedder.ready:
             return 0
-        frame = self.cfg.sample_rate * 2 * self.cfg.frame_ms // 1000
-        frames = [pcm[i:i + frame] for i in range(0, len(pcm) - frame + 1, frame)]
-        if not frames:
+        parts, level, seconds = voiced_parts(pcm, self.cfg.sample_rate, self.cfg.frame_ms, self.ENROLL_SECONDS_PER_PART)
+        if not parts:
             return 0
-        dbs = [frame_db(f) for f in frames]
-        loud = sorted(dbs)[len(dbs) // 2:]
-        level = sum(loud) / len(loud)
-        voiced = b"".join(f for f, d in zip(frames, dbs) if d >= max(level - 20.0, -55.0))
-        seconds = len(voiced) / (self.cfg.sample_rate * 2)
-        parts = max(2, min(4, int(seconds // self.ENROLL_SECONDS_PER_PART)))
-        step = len(voiced) // parts // 2 * 2
         n = 0
-        for k in range(parts):
-            emb = await asyncio.to_thread(self.embedder.embed, voiced[k * step:(k + 1) * step])
+        for k, part in enumerate(parts):
+            emb = await asyncio.to_thread(self.embedder.embed, part)
             if emb is not None:
                 self.voiceprint.add(-1 - k, emb, level)
                 n += 1
@@ -982,23 +1105,113 @@ class Session:
 
     async def _enroll(self, u: Utterance) -> None:
         """An answered utterance teaches the caller's print, unless it was judged someone else's."""
+        if self.meeting and self.embedder is not None and self.embedder.ready:
+            await self._meet(u)
+        if self.owner_file is not None and not self.owner_name and self.name_asks < self.NAME_ASKS and u.text:
+            self.name_asks += 1
+            self._spawn(self._learn_name())
         if self.embedder is None or u.speech_ms < self.cfg.voice_enroll_ms or (u.who or {}).get("label") == "other":
             return
+        if (self.voiceprint.owner and (u.who or {}).get("label") != "caller"
+                and not self.voiceprint.takes((u.who or {}).get("sim"))):
+            return                                # a kept print learns only from a voice it already knows as theirs,
+                                                  # or, while it is thin, one nearer theirs than not (Voiceprint.takes)
         emb = (u.who or {}).get("emb")
         if emb is None:
             emb = await self._embed(u)
         if emb is not None:
+            self.voiceprint.learn(emb, (u.who or {}).get("sim"))     # before it joins the mean it is measured against
             self.voiceprint.add(u.id, emb, u.level)
             self.rec.write("voice_enroll", utt=u.id, n=len(self.voiceprint.entries))
+
+    NAME_ASKS = 6                        # their first lines of a call are read for what to call them, while it is unknown
+    NAME_PROMPT = ("Below is what a person said to a voice assistant that had just asked what to call them. The text is "
+                   "recognized speech and may hold errors. If they said what they want to be called, reply with that name "
+                   "alone, as they said it. If they did not, reply with the single word NONE.")
+
+    async def _learn_name(self) -> None:
+        """The other half of the introduction: what they asked to be called, read from their own lines by the
+        responder's model and kept beside the voiceprint (owner.json), so every later call knows who it is beside."""
+        said = "\n".join(t.text for t in self.ledger.turns[-12:] if t.role == "user" and t.text)
+        if not said:
+            return
+        name = ""
+        try:
+            async for piece in self.llm.lines([{"role": "system", "content": self.NAME_PROMPT},
+                                               {"role": "user", "content": said}], max_tokens=20):
+                name += piece
+        except Exception as exc:  # noqa: BLE001 - not knowing a name is no reason to disturb the call
+            self.rec.write("owner", error=f"{type(exc).__name__}: {str(exc)[:120]}")
+            return
+        name = name.strip().strip("\"'。.，, ")
+        if not name or name.upper() == "NONE" or len(name) > 40 or "\n" in name or self.owner_name:
+            return
+        self.owner_name = name
+        self.system = self._system(self.p)
+        try:
+            self.owner_file.write_text(json.dumps({"name": name}, ensure_ascii=False), encoding="utf-8")
+            self.owner_file.chmod(0o600)
+        except OSError as exc:
+            self.rec.write("owner", error=f"{type(exc).__name__}: {str(exc)[:120]}")
+        self.rec.write("owner", what="name kept")
+        self.ledger.event(f"(they asked to be called {name}: you will know it from now on)")
+
+    MEET_SECONDS = 8.0                   # this much of their voice, over the words it answered, makes the kept print
+
+    async def _meet(self, u: Utterance) -> None:
+        """The first call on their machine: the words it answers are gathered until there is enough voice to know them
+        by, then kept (embeddings in the home folder, never the audio) and they are told."""
+        self.meeting_audio.extend(u.audio)
+        del self.meeting_audio[:-(self.cfg.sample_rate * 2 * 40)]
+        parts, level, seconds = voiced_parts(bytes(self.meeting_audio), self.cfg.sample_rate, self.cfg.frame_ms,
+                                             self.ENROLL_SECONDS_PER_PART)
+        if seconds < self.MEET_SECONDS:
+            return
+        embs = [e for e in [await asyncio.to_thread(self.embedder.embed, p) for p in parts] if e is not None]
+        if len(embs) < MIN_ENROLL:
+            return
+        self.voiceprint.clear()
+        self.voiceprint.owner = True
+        for k, emb in enumerate(embs):
+            self.voiceprint.add(-1 - k, emb, level)
+        self.meeting = False
+        self.meeting_audio.clear()
+        try:
+            self.voiceprint.save(self.owner_print)
+        except OSError as exc:
+            self.rec.write("voice_enroll", source="met", error=f"{type(exc).__name__}: {str(exc)[:120]}")
+            return
+        self.rec.write("voice_enroll", source="met", n=len(embs), voiced_s=round(seconds, 1))
+        self.ledger.event("(you know their voice now, and will from now on: other people talking nearby are not taken "
+                          "for them. Let them know in a few words when you next speak)")
+        await self.send(type="voiceprint", state="kept")
+
+    def _keep_print(self) -> None:
+        """What a call learned of the owner's voice, and of the voices beside them, goes into the kept print."""
+        vp = self.voiceprint
+        if self.owner_print is None or not vp.owner or not vp.changed:
+            return
+        try:
+            vp.save(self.owner_print)
+            self.rec.write("voice_enroll", source="kept", learned=len(vp.learned), others=len(vp.others))
+        except (OSError, IndexError) as exc:
+            self.rec.write("voice_enroll", source="kept", error=f"{type(exc).__name__}: {str(exc)[:120]}")
 
     async def _not_for_me(self, why: str):
         """The words were someone else's: not answered, not added to the history; the line goes on."""
         text = self.utt.text if self.utt else ""
         self.rec.write("not_for_me", why=why, text=text, level=self.utt.level if self.utt else None)
         await self.send(type="decision", what="not_for_me", why=why, text=text)
+        who = (self.utt.who or {}) if self.utt else {}
+        if who.get("emb") is not None and who.get("label") != "caller" and self.utt.speech_ms >= self.cfg.voice_enroll_ms:
+            self.voiceprint.not_theirs(who["emb"])        # whoever it was is known the next time they speak
+            self._keep_print()
         if why in ("far", "voice"):
             self._hold_other_speaker()
         self.utt, self.judged = None, None
+        if self.from_beside and self.cfg.sleep_when_idle and not self.other_speaker_active:
+            self.woke, self.woke_at = "", 0.0     # it was beside them and the words were not for it: quiet again,
+            await self.sleep("elsewhere")         # nothing said
 
     # ------------------------------------------------------------------ judgements
     def now(self, quiet_s: float | None = None) -> Now:
@@ -1126,8 +1339,8 @@ class Session:
                 await asyncio.wait_for(self._asr_send_lock.acquire(), self.ASR_RESTART_LOCK_TIMEOUT_S)
                 acquired = True
                 queued = 0
-                if self._asr_in is not None:
-                    while not self._asr_in.empty():
+                if self._asr_in is not None and self.recognizer_factory is None:   # a rebuilt stream hears what was
+                    while not self._asr_in.empty():                                # said meanwhile (the queue's 8 s)
                         try:
                             self._asr_in.get_nowait()
                             queued += 1
@@ -1199,9 +1412,14 @@ class Session:
         self._asr_watch(now)
         if (self.woke == "voice" and self.utt is None and not any(t.news for t in self.tasks)
                 and now - self.woke_at >= self.ASR_WAKE_GRACE_S):
+            spoken = self.voice_since_final >= self.ASR_VOICE_MS
             self.woke, self.woke_at = "", 0.0
-            self.rec.write("asr", what="voice wake produced no words; asking the user to repeat")
-            await self.respond("no_words")
+            if spoken:                            # a sentence's worth of voice and no words: they did speak to it
+                self.rec.write("asr", what="voice wake produced no words; asking the user to repeat")
+                await self.respond("no_words")
+            else:                                 # a cough, a door, a word across the room: nothing was said to it
+                self.rec.write("asr", what="voice wake produced no words; quiet again")
+                await self.sleep("no words")
             return
         if self.speaking and now > getattr(self, "speaking_until", 0.0):
             # The client never reported the line finished. Its own length said it must be over by now, so it is: this is
@@ -1414,12 +1632,84 @@ class Session:
                 if due is not None:
                     self._spawn(self._task_report_check(due, self.gen))
                     return True
+        if self.remark_due and self._remark_open(now):
+            self.remark_due = False
+            self._spawn(self._remark_check(self.gen))
+            return True
         if self.asleep:
             return True
         if self.cfg.sleep_after_s is not None and rest_s >= self.cfg.sleep_after_s and (self.open_tasks() or self.cfg.sleep_when_idle):
+            if self._settle_due(now):             # stepping back from a conversation: a few words first, once
+                self.settled = True
+                self._spawn(self.respond("settle", quiet_s=rest_s))
+                return True
+            if self.settled and quiet_s < self.cfg.settle_grace_s:
+                return False                      # just said: they may still go on with it
             await self.sleep("task" if self.open_tasks() else "quiet")
             return True
         return False
+
+    SEEN_MAX = 16
+
+    def observe(self, text: str, *, pause: bool = False) -> None:
+        """Something happened in the session the user works in (the harness tells it: harness.py). Kept until the agent
+        next speaks of it; `pause`: that work has stopped for now, the moment a word about it could fall."""
+        text = " ".join((text or "").split())
+        if text and (not self.seen or self.seen[-1] != text):
+            self.seen = (self.seen + [text])[-self.SEEN_MAX:]
+        if pause and self.seen:
+            self.remark_due = True
+
+    def seen_lines(self) -> list[str]:
+        return list(self.seen)
+
+    def _remark_open(self, now: float) -> bool:
+        """May it say something of its own accord about their session now? The engine's part: nobody has the floor,
+        they have not asked for quiet, the last such word is far enough back, and they have not let two pass."""
+        from .decisions.quiet import lead_enabled
+        return (self.cfg.sleep_when_idle and lead_enabled() and not self.quiet_mode() and self.remarks_unanswered < 2
+                and now >= self.remark_at and "remark" not in self.busy)
+
+    async def _remark_check(self, gen: int) -> None:
+        self.busy.add("remark")
+        try:
+            was_beside = self.asleep
+            answers = await self._ask("remark", session_remark.QUESTION, session_remark.state(self))
+            if (self.closed or gen != self.gen or self.utt is not None or self.speaking or self.generating
+                    or self.quiet_mode() or not self.seen):
+                return
+            score = round(P(session_remark.B.merge(answers), "remark").get("worth_saying", 0.0), 3)
+            if not session_remark.worth_saying(answers):
+                self.rec.write("remark", action="held", worth_saying=score)
+                return
+            self.rec.write("remark", action="say", worth_saying=score)
+            seen, self.seen = self.seen, []
+            self.ledger.event("(in the session they are working in, since you last spoke of it:\n"
+                              + "\n".join(seen) + ")")
+            await self.respond("remark")
+            turn = self.replies.get(self.gen)
+            if turn is not None and turn.text:
+                self.remark_at = time.monotonic() + self.cfg.remark_gap_s * 2 ** self.remarks_unanswered
+                self.remarks_unanswered += 1
+            elif was_beside:                      # it read what happened and had nothing to say: quiet as before
+                await self.sleep("quiet")
+        finally:
+            self.busy.discard("remark")
+
+    def typed(self) -> None:
+        """They typed to the harness: here, and at the keyboard (Config.typing_hold_s)."""
+        self.typed_at = time.monotonic()
+
+    def typing(self, now: float | None = None) -> bool:
+        return (now if now is not None else time.monotonic()) - self.typed_at < self.cfg.typing_hold_s
+
+    def _settle_due(self, now: float) -> bool:
+        """Beside them all day, leaving a conversation is marked with a few words, so the quiet that follows reads as
+        "still here" and not as gone. Only a conversation: one question and its answer ends without it. Not while
+        work is going on, they asked for quiet, or they are typing: then it simply goes quiet."""
+        from .decisions.quiet import lead_enabled
+        return (self.cfg.sleep_when_idle and not self.settled and self.stretch_turns >= 2 and not self.open_tasks()
+                and not self.quiet_mode() and not self.typing(now) and lead_enabled())
 
     async def _task_report_check(self, task: T.Task, gen: int) -> None:
         """Give each result its own decision, and keep deferred results available on request."""
@@ -1451,8 +1741,9 @@ class Session:
         (Config.wake_voice_ms of it), a task's news, or the client wakes the session. Not while anyone has the floor."""
         if self.asleep or self.closed or self.utt is not None or self.speaking or self.generating:
             return False
-        self.asleep, self.wake_ms, self.woke = True, 0, ""
+        self.asleep, self.wake_ms, self.woke, self.wake_wait_ms = True, 0, "", 0
         self.woke_at = 0.0
+        self.from_beside, self.stretch_turns, self.settled = False, 0, False
         self.preroll.clear()
         await self.send(type="sleep", why=why)
         return True
@@ -1463,6 +1754,7 @@ class Session:
         self.asleep, self.woke = False, why
         self.woke_at = time.monotonic() if why == "voice" else 0.0
         if why == "voice":
+            self.from_beside = True
             # A stale stream watchdog must not rebuild the recognizer while wake audio is being replayed.
             self.asr_stream_at = self.asr_at = self.woke_at
             self.voice_since_result = self.voice_since_final = 0.0
@@ -1472,16 +1764,46 @@ class Session:
         await self.send(type="wake", why=why)
         return True
 
+    WAKE_VOICE_CHECK_MS = 1000           # asleep with a kept print: this much is heard before waking, to tell whose voice
+
     async def _doze(self, pcm: bytes) -> None:
         """A frame while asleep: kept for a moment, and listened to only for a voice. Enough of it in a row wakes the
         session, which then hears the kept audio as if it had been awake, so the first words are not lost."""
         self.preroll += pcm
-        del self.preroll[:-(self.cfg.sample_rate * 2 * self.cfg.sleep_preroll_ms // 1000)]
-        voiced, heard = self._voice(pcm)
-        self.wake_ms = self.wake_ms + heard if voiced else 0
-        if self.wake_ms < self.cfg.wake_voice_ms:
-            return
+        keep_ms = max(self.cfg.sleep_preroll_ms, 2 * self.WAKE_VOICE_CHECK_MS + 400 if self.wake_wait_ms else 0)
+        del self.preroll[:-(self.cfg.sample_rate * 2 * keep_ms // 1000)]      # while whose voice it is is being told, enough
+        voiced, heard = self._voice(pcm)                                      # of it is kept for the second look
+        if self.wake_wait_ms:                     # enough voice already: hearing a little more of it, to know whose
+            before = self.wake_wait_ms
+            self.wake_wait_ms += len(pcm) * 1000 // (self.cfg.sample_rate * 2)
+            check = self.WAKE_VOICE_CHECK_MS
+            if not (before < check <= self.wake_wait_ms or before < 2 * check <= self.wake_wait_ms):
+                return                            # looked at once at one second of it, and once more at two
+        else:
+            self.wake_ms = self.wake_ms + heard if voiced else 0
+            if self.wake_ms < self.cfg.wake_voice_ms:
+                return
+            if self._voice_filter_available() and self.voiceprint.owner:
+                self.wake_wait_ms = self.wake_ms
+                return
         held, frame = bytes(self.preroll), self.cfg.sample_rate * 2 * self.cfg.frame_ms // 1000
+        if self.wake_wait_ms:
+            again = self.wake_wait_ms >= 2 * self.WAKE_VOICE_CHECK_MS      # the second look, on twice as much of it
+            clip = held[-(self.cfg.sample_rate * 2 * self.WAKE_VOICE_CHECK_MS * (2 if again else 1) // 1000):]
+            try:
+                emb = await asyncio.to_thread(self.embedder.embed, clip)
+            except Exception:  # noqa: BLE001 - a model that fails is no reason to stay deaf
+                emb = None
+            who = self.voiceprint.judge(emb, None, self.cfg.voice_verdict_ms)
+            self.rec.write("voice", what="wake check", label=who["label"], sim=who["sim"], again=again)
+            if emb is not None and who["label"] == "unknown" and not again:
+                return                            # could be them, could be someone who sounds a little like them (a
+                                                  # colleague woke it twenty times in half an hour, and was answered
+                                                  # once): another second is heard before deciding
+            self.wake_wait_ms = 0
+            if who["label"] == "other":           # not their voice (the second look had twice as much of it to tell): it
+                self.wake_ms = 0                  # stays as it was. Still unsure, it wakes: a thin print leaves its own
+                return                            # owner unsure, and who the words are for is asked of Jev once awake
         self.preroll.clear()
         await self.wake("voice")
         for i in range(0, len(held), frame):
@@ -1496,7 +1818,11 @@ class Session:
             self.transition = None
         last = self.ledger.last_agent()
         event = speaking.event_text(kind, last=last.text if last else "", quiet_s=quiet_s, listen=listen, who=who)
-        return speaking.data_line(pace, event, self.speak_language, self.tasks_line(news=news, task_ids=task_ids))
+        clock = ""
+        if self.cfg.user_clock and kind != "listen" and (
+                kind == "pickup" or time.monotonic() - getattr(self, "clock_told", 0.0) >= 1800):
+            clock, self.clock_told = speaking.user_clock(self.cfg.user_clock), time.monotonic()
+        return speaking.data_line(pace, event, self.speak_language, self.tasks_line(news=news, task_ids=task_ids), clock)
 
     @property
     def rec(self) -> Recorder:
@@ -1537,7 +1863,7 @@ class Session:
                         accent=(new.extra.get("display") or {}).get("accent"))
         await self.respond("take_over", who=old.short)
 
-    UNPROMPTED = ("lead", "check", "hangup")      # lines the agent says into a quiet on its own
+    UNPROMPTED = ("lead", "check", "hangup", "settle", "remark")   # lines the agent says into a quiet on its own
 
     async def respond(self, kind: str, quiet_s: float = 0.0, who: str = "", task_ids: set[int] | None = None):
         self.gen += 1
@@ -1548,6 +1874,8 @@ class Session:
         self.response_task, self.response_state = response_task, response_state
         self.last_kind = kind
         event = speaking.EVENTS.get(kind, speaking.UNKNOWN)
+        if self.utt is not None and event.answers_user:      # the words this reply answers (_already_answering)
+            response_state["answering"] = re.sub(r"[\W_]+", "", (self.utt.text or "").lower())
         status_words = self.utt.heard if self.utt is not None and event.answers_user and kind != "hushed" else ""
         status_tasks = T.status_targets(status_words, self.tasks)
         status_line = T.status_answer(status_words, status_tasks, self.speak_language)
@@ -1560,12 +1888,13 @@ class Session:
             await self.wake("speak")              # it never talks in its sleep
         news = [t for t in self.tasks if t.news and (task_ids is None or t.id in task_ids)]
         waiting_news = {t.id: (t.status, t.result) for t in news if t.status == T.WAITING}
-        result_ids = {t.id for t in news if t.status != T.RUNNING} if kind == "task_back" else set()
-        # A result already told stays in what the responder reads, so a later question about it can be answered. One
-        # not told yet is kept back until its own report: said in passing, it would be told again as news.
+        # Whoever speaks knows where its work stands: a result that has come back is in front of the responder on every
+        # line, told or not (kept back until its own report, it spoke of a finished task as still running). Having
+        # told one, it marks it with /reported, so it is not brought up again as news.
+        result_ids = {t.id for t in news if t.status != T.RUNNING}
         told_ids = {t.id for t in self.tasks if not t.open and not t.news}
         response_state["reportable"] = result_ids | set(status_news)
-        line = self.data_line(kind, quiet_s, who=who, news=kind == "task_back", task_ids=task_ids)
+        line = self.data_line(kind, quiet_s, who=who, news=True, task_ids=task_ids)
         if self.utt is not None and event.answers_user:
             if self.utt.level is not None:
                 self.caller_levels = (self.caller_levels + [self.utt.level])[-20:]
@@ -1574,6 +1903,9 @@ class Session:
             self.ledger.close_open(self.p.short, line)
             await self.send(type="user", text=text, partial=False)
             self.user_turns += 1
+            self.stretch_turns += 1
+            self.remarks_unanswered = 0
+            self.from_beside = self.settled = False   # answered: the words were for it, and the conversation is on
             self.user_pending = False             # this line is the answer to what they said
             self.spoke_into_quiet = 0
             self.utt = None
@@ -1611,6 +1943,9 @@ class Session:
                         if not speaking.has_voice(text):  # a tag with no word or sound beside it cannot be voiced: not said
                             self.rec.write("unvoiced", gen=gen, text=text)
                             continue
+                        if getattr(self, "finishing", None) == gen:
+                            break                         # asked to finish the sentence it was on and then answer: the
+                                                          # rest of this reply is not said (it used to talk on through it)
                         line_id = uuid.uuid4().hex
                         self.lines[line_id] = text
                         turn.text = (turn.text + "\n" + text).strip()
@@ -1633,6 +1968,8 @@ class Session:
                 except Exception as exc:  # noqa: BLE001 - the provider refused, timed out or dropped the stream
                     error = f"{type(exc).__name__}: {str(exc)[:160]}"
                 if turn.text or turn.acts or gen != self.gen:
+                    break
+                if kind == "remark" and not error:    # it may have nothing to say: that is an answer, not a failure
                     break
                 self.rec.write("no_reply", gen=gen, kind=kind, attempt=attempt, error=error)
                 if attempt == 2:                      # twice nothing: the page is told, the quiet question takes it from here
@@ -1658,9 +1995,14 @@ class Session:
                 await self._say(ACTS_SAID.get(verb, ACTS_SAID["task"]), gen, turn)
             if delivered_text:
                 snapshots = {**waiting_news, **status_news, **response_state["reported"]}
+                # a result that was in front of it and that it did not mark: Jev reads the line for whether it was told
+                unmarked = {t.id: (t.status, t.result) for t in news
+                            if t.id in result_ids and t.id not in snapshots and t.news} if had_spoken_text else {}
+                if unmarked:
+                    self._spawn(self._told_check(gen, turn.text, unmarked))
                 if response_state["played"] and response_state["playback_idle"]:
                     self._mark_task_news_reported(gen, snapshots)
-                elif gen == self.gen and snapshots:
+                elif gen == self.gen and (snapshots or unmarked):
                     self.pending_task_reports[gen] = {
                         "snapshots": snapshots,
                         "played": response_state["played"],
@@ -1724,7 +2066,7 @@ class Session:
 
     def _maybe_backchannel(self) -> None:
         """Let one brief reaction in after two continuous seconds of voice, no more often than every five seconds."""
-        if (self.voice_run_ms < 2000 or self.speaking or self.generating or self.asleep or self.backchannel_busy
+        if (self.cfg.listen_facts or self.voice_run_ms < 2000 or self.speaking or self.generating or self.asleep or self.backchannel_busy
                 or self._someone_else() or (self.embedder is not None and self.utt and self.utt.who is None)
                 or self.backchannel_cooldown_ms > 0):
             return
@@ -1753,12 +2095,28 @@ class Session:
         await self.send(type="stop", gen=self.gen)
         self.stopping = False                     # ready for the next burst
 
+    def _already_answering(self, text: str) -> bool:
+        """A recognizer sends the words of a sentence more than once: as it hears them, when it closes them, and now
+        and then once more after that. Arriving while the reply to those very words is being written and nothing of it
+        has played, such a piece is not the user speaking again: taken for that, it cancelled the reply a tenth of a
+        second after it began, twice in a row, and the user was never answered ("哎，人呢？")."""
+        state = self.response_state
+        if not self.generating or state is None or state.get("gen") != self.gen or state.get("played"):
+            return False
+        answered = state.get("answering") or ""
+        said = re.sub(r"[\W_]+", "", text.lower())
+        return bool(answered) and bool(said) and said in answered
+
     async def _defer_unplayed_response(self) -> bool:
         """A new user turn before the first playback cancels a queued/generated answer and returns to turn-taking."""
         task, state = self.response_task, self.response_state
         if (not self.generating or state is None or state.get("gen") != self.gen or state.get("played")
                 or task is None or task.done()):
             return False
+        if self.cfg.floor_facts:                  # as our product does: no rule drops a reply because they made a sound.
+            return False                          # What their words are goes to Jev (decisions/floor.py, asked while a
+                                                  # reply is being written as while it plays): a reaction and it is
+                                                  # said, a stop or something of their own and it gives way
         old_gen = self.gen
         task.cancel()
         await self._stop_line()
@@ -1766,7 +2124,29 @@ class Session:
                        gen=old_gen)
         return True
 
+    SAFE_TAIL_S = 2.5
+    MOVE_COOLDOWN_S = 2.5
+    TAIL_ANSWER_S = 2.5
+
+    def _answer_tail_words(self) -> None:
+        """The line has just ended. Words they said over its last moments, with nothing since, were their answer to it
+        (they start answering a question as it finishes being asked): a turn, answered now. They used to go on the
+        record as talk over the line and were never answered."""
+        over, self.last_over = self.last_over, None
+        if over is None or self.utt is not None or self.generating or self.safe_hold or self.asleep:
+            return
+        turn, when = over
+        if time.monotonic() - when > self.TAIL_ANSWER_S or not self.ledger.turns or self.ledger.turns[-1] is not turn:
+            return
+        self.ledger.turns.pop()
+        self._open_utterance()
+        self.utt.over = False
+        self.utt.segments.append((time.monotonic(), turn.text))
+        self.rec.write("respond", what="words over the end of the line: answered as a turn", text=turn.text[:80])
+        self._spawn(self.respond("spoke"))
+
     async def safe_word(self, text: str):
+        self.safe_hold, self.safe_at = True, time.monotonic()
         await self._stop_line()
         self.utt = None
         self.pace = self.cfg.start_pace

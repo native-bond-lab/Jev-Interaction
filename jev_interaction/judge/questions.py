@@ -14,6 +14,8 @@ agent's short name.
 """
 from __future__ import annotations
 
+import re
+
 # what a real "no" is: about what the user wants to happen, never about tone or swearing
 REAL_NO = ("they want what is happening to end: they tell the agent to stop, quit or leave them alone, or say they do not "
            "want this; anger, swearing, arguing, refusing a request or venting are the user still in the conversation")
@@ -148,6 +150,37 @@ def listen(name: str) -> dict:
         "answer_due": "they have asked something or are waiting for a reply: an answer, when they finish"}}
 
 
+def listen_facts(name: str) -> dict:
+    """A listening sound that could be left out, asked as facts about the user's words (as our product asks it): a sound
+    belongs at a point a listener reacts to, and where they have stopped partway through a thought and are looking for
+    how to go on. Asked only "point or middle", a halting sentence was the middle, and a long hesitant talk got a
+    quarter of the sounds it had before. What the sound is stays the responder's."""
+    return {
+        "listen_asks": {"type": "choice", "instructions": "Look only at what the user is saying right now. Is it a question or a "
+                        f"request to {name} that waits for an answer, or are they telling something?", "criteria": {
+                            "asks": f"a question or a request to {name}: it wants an answer when they finish",
+                            "tells": "they are telling something: a story, an account, a feeling, a list"}},
+        "listen_point": {"type": "choice", "instructions": "Where is the user in what they are saying, at this very moment?",
+                         "criteria": {
+                             "point": ("they have just reached a point a listener reacts to: the gist of what they are telling, "
+                                       "something funny, sad, surprising or intimate"),
+                             "searching": ("they have stopped partway through a thought and are looking for how to go on: a "
+                                           "sentence left open, a trailing-off, a pause after a few words; a small sound from "
+                                           "the listener tells them there is no hurry"),
+                             "flowing": ("they are in full flow: the words are coming, and nothing in them waits for a sign "
+                                         "from the listener")}}}
+
+
+def listen_sound_p(answers: dict, paused: bool) -> float:
+    """How sure it is that a listening sound belongs here: a point reached or a thought left hanging, and nothing asked
+    that waits for an answer. A hanging thought counts only while they are quiet: "Um, I think..." is searching while
+    the voice still goes, and a sound there lands on their next words."""
+    def p(q, c):
+        return ((answers.get(q) or {}).get("probabilities") or {}).get(c, 0.0)
+    here = p("listen_point", "point") + (p("listen_point", "searching") if paused else 0.0)
+    return round(min(1.0, here) * (1 - p("listen_asks", "asks")), 4)
+
+
 def who(name: str, cast: dict[str, tuple[str, str]]) -> dict:
     """`cast`: the others who can be put on this line, id -> (name, what they are for)."""
     listed = "; ".join(f"{n} ({task})" for n, task in cast.values())
@@ -179,10 +212,70 @@ def floor_criteria(name: str, *, finish: bool, overrule: bool, aside: bool, jump
     return c
 
 
+def addressed(name: str) -> dict:
+    """Who the words are for (Config.not_for_me; always asked beside the user all day, where the microphone hears the
+    room). A fact of its own beside the turn and floor questions: decided `someone_else` at Config.elsewhere_min, the
+    words are not answered and not kept. The state says what the voiceprint made of the voice, when there is one."""
+    return {"type": "choice", "instructions": (
+        f"{name} listens through an open microphone in a room where the user also talks with other people and other "
+        f"people talk. Look at the latest words and, if given, `voice_check`. Who are they said to?"), "criteria": {
+        "agent": (f"to {name}, or they may well be: they go on from the conversation with {name}, ask or tell {name} "
+                  "something, or nothing shows they are meant for anyone else"),
+        "someone_else": (f"not to {name}: the words call another person by name (any name that is not {name}'s), talk "
+                         f"with someone about a matter {name} was never part of, belong to another call, or come in "
+                         "another person's voice")}}
+
+
 def elsewhere(name: str) -> str:
     """The "not said to me" choice (Config.not_for_me), offered in the turn and floor questions."""
     return (f"the words are not meant for {name}: the user is talking to someone else in the room (often by name), or it is "
             f"another voice in the background; {name} carries on as if nothing was said to them")
+
+
+FILLERS = re.compile(r"(?:ah+|a+h|oh+|uh+|um+|mm+|hm+|mhm|ha+|he+|yeah|嗯|啊|哦|噢|唔|呃|哈|呀|嘿)", re.I)
+
+
+def only_a_sound(text: str) -> bool:
+    """The recognizer put letters to it and none of them are words ("Mm-hmm.", "嗯", "Um...", "Haha.")."""
+    letters = re.sub(r"[\W_]+", "", (text or "").lower())
+    return bool(letters) and not FILLERS.sub("", letters)
+
+
+def sound(name: str) -> dict:
+    """The user's utterance is only a sound (`only_a_sound`), asked with the turn questions, as our product does: a
+    filler goes to Jev, not to a rule or a clock. `done` does not tell a reply from a hesitation (on moments cut from a
+    real call it gave "Um..." after a question 0.59-0.70 and "Mm-hmm." after one 0.69-0.79); this fact gave the replies
+    reply 0.62-0.94 and the hesitations starting 0.65-0.94. The agent takes the sound up when `reply` reaches
+    Config.sound_reply_min, and otherwise goes on listening."""
+    return {"type": "choice", "instructions": (
+        f"The user has made only a short sound, no words. Coming right after {name}'s last line, what is it?"),
+        "criteria": {
+            "reply": (f"their reply to {name}: it answers, agrees, reacts or shows a feeling about what {name} just said, "
+                      f"and now they wait for {name}"),
+            "starting": ("the start of something they are about to say: a hesitation or a thinking sound (um, uh, a "
+                         "drawn-out mm), and they will go on"),
+            "passing": f"not meant for {name}: a cough, a sigh to themselves, a sound at something else on their end"}}
+
+
+FLOOR_FACTS = ("reaction", "stop", "question", "backtalk")
+
+
+def floor_facts(name: str) -> dict:
+    """Both talk at once, as one fact: what the user's words over the line are (Config.floor_facts). Four answers that
+    do not overlap and leave nothing out; the engine takes the likeliest, and the pace turns it into the one thing done
+    (decisions/floor.py). The question it stands in for mixes facts and actions, each action with its own line: words
+    that reached none of them were left unanswered while the agent talked on ("喂喂喂" over a story: carry_on 0.78).
+    The state is sent as an object, with the words in `user_words_over_it` and the line in `agent_line`."""
+    return {"type": "choice", "instructions": (
+        f"Look only at `user_words_over_it`, what the user said while {name} was talking (`agent_line`). What is it?"),
+        "criteria": {
+            "reaction": "a listening sound or a reaction that needs no answer: mm, yes, right, ok, a laugh, a gasp, playing along",
+            "stop": (f"the user wants {name} to stop: asks {name} to stop or wait, a real no ({REAL_NO}), or asks for something "
+                     "else: a different kind of talk, another subject, to take the lead themselves"),
+            "question": (f"something of the user's own that wants an answer from {name}: a question, an answer to what {name} "
+                         "asked, news, a remark about what is being said, calling for their attention"),
+            "backtalk": ("talking back inside the play: teasing, a dare, cheeky back-talk, a protest that is part of it; not "
+                         "asking for anything different and not a real no")}}
 
 
 def floor(name: str, criteria: dict) -> dict:

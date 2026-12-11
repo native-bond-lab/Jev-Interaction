@@ -321,6 +321,23 @@ class FakeHubSocket:
     async def close(self): ...
 
 
+OLDER_LOOP = {   # the loop of listen calls, kept for a Claude Code without asyncRewake (JEV_CONNECT_LOOP=listen)
+    "test_the_session_listens_does_the_work_says_the_outcome_and_listens_again",
+    "test_the_outcome_is_heard_however_the_session_names_it_and_an_empty_say_is_told_so",
+    "test_say_and_listen_called_together_end_the_turn_with_the_outcome_whichever_arrives_first",
+    "test_a_turn_ending_while_voice_interaction_is_on_is_sent_back_to_listening",
+    "test_interrupting_the_listen_call_puts_the_user_back_at_the_keyboard"}
+
+
+@pytest.fixture(autouse=True)
+def which_loop(request, monkeypatch, tmp_path):
+    monkeypatch.setattr(CC, "WAITERS", tmp_path / "connect")
+    if request.node.name in OLDER_LOOP:
+        monkeypatch.setenv("JEV_CONNECT_LOOP", "listen")
+    else:
+        monkeypatch.delenv("JEV_CONNECT_LOOP", raising=False)
+
+
 def connector():
     """Claude Code's connector with what it writes kept, joined to a hub that keeps what it is sent."""
     out, hub = io.StringIO(), FakeHubSocket()
@@ -1250,3 +1267,42 @@ def test_deepseek_harness_plugin_sets_up_starts_and_stops_the_call_server(tmp_pa
     assert out["on"].startswith("Voice interaction is on")
     assert [k["harness"] for k in out["links"]] == ["DeepSeek Harness"]
     assert out["off"] == "Voice interaction is off." and out["gone"] is True
+
+
+async def waiter(c):
+    """What bin/wait.mjs does: connect to the port the session left, and read the one answer."""
+    port = int(next(CC.WAITERS.glob("*.port")).read_text())
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(b"wait\n")
+    return reader, writer
+
+
+async def test_between_requests_the_session_is_idle_and_its_waiter_brings_the_next_one():
+    c, hub, written = connector()
+    await call(c, 1, "listen")
+    assert c.on and "End your turn now" in answer(written, 1)            # no endless turn: the keyboard stays theirs
+    await call(c, 2, "hook", event="Stop", session_id="abc-123")
+    assert answer(written, 2) == "{}" and (CC.WAITERS / "abc-123.port").exists()   # the turn ends; the waiter can find it
+    reader, writer = await waiter(c)
+    await settle()
+    c.prompts.put_nowait({"type": "prompt", "task": "3", "text": "fix the login test"})
+    woke = json.loads(await asyncio.wait_for(reader.readline(), 2))
+    assert "task 3" in woke["text"] and "fix the login test" in woke["text"] and "end your turn" in woke["text"]
+    assert hub.got[-1] == {"type": "turn_start", "text": "fix the login test", "ours": True}
+    await call(c, 3, "hook", event="Stop")                               # it stopped without saying the outcome: once
+    assert json.loads(answer(written, 3))["decision"] == "block" and "say" in answer(written, 3)
+    await call(c, 4, "say", task="3", text="Fixed.")
+    await call(c, 5, "hook", event="Stop")
+    assert answer(written, 5) == "{}" and hub.got[-1] == {"type": "turn_end", "text": ""}
+
+
+async def test_a_waiter_ends_with_nothing_when_voice_is_turned_off_or_a_newer_one_takes_its_place():
+    c, hub, written = connector()
+    await call(c, 1, "listen")
+    first, keep1 = await waiter(c)                                       # (the writers are held: dropped, they hang up)
+    await settle()
+    second, keep2 = await waiter(c)
+    assert json.loads(await asyncio.wait_for(first.readline(), 2)) == {}  # the newest gets the next request
+    await call(c, 2, "stop")
+    assert json.loads(await asyncio.wait_for(second.readline(), 2)) == {} and not list(CC.WAITERS.glob("*.port"))
+    assert keep1 and keep2

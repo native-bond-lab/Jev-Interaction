@@ -119,9 +119,10 @@ class Turn(Decision):
             qs.update(CUT_IN.questions(s, ctx))
         if HANDOVER.ready(s, ctx):
             qs.update(HANDOVER.questions(s, ctx))
-        if s._offer_elsewhere():                                    # the only reader of `kind` is the "not said to me" choice
-            qs["kind"] = Q.kind(s.p.short)
-            qs["kind"]["criteria"]["elsewhere"] = Q.elsewhere(s.p.short)
+        if s.cfg.judge_provider != "bailian" and Q.only_a_sound(s.utt.text):   # a reply, a hesitation, or nothing to it
+            qs["sound"] = Q.sound(s.p.short)
+        if s._offer_elsewhere():                                    # who the words are for, a fact of its own
+            qs["addressed"] = Q.addressed(s.p.short)
         # "stop talking and leave me alone" read from what they said, beside the rest: no extra request, no extra wait
         if s.quiet_hint:
             if s.cfg.judge_provider == "bailian":
@@ -136,6 +137,8 @@ class Turn(Decision):
         state["user_earlier_lines"] = B.earlier_user_lines(s.ledger, s.cfg.judge_turns)
         if ctx.get("may_cut"):                                      # the cut-in fact points at a field of its own
             state = CUT_IN.pointed(state, s)
+        if s.voice_reading():
+            state["voice_check"] = s.voice_reading()
         return state
 
     @staticmethod
@@ -146,8 +149,7 @@ class Turn(Decision):
         return s.utt is not None and s.utt.id == ctx["utt_id"]      # still the same utterance
 
     async def apply(self, s, answers, ctx):
-        kind = P(answers, "kind")
-        if s._someone_else() or (s._offer_elsewhere() and kind and max(kind, key=kind.get) == "elsewhere"):
+        if s._someone_else() or s.said_elsewhere(answers):
             await s._not_for_me(s._someone_else() or "jev")
             return
         await s._update_pace(Q.pace_probs(answers, [p.name for p in s.cfg.paces], s.cfg.start_pace))
@@ -163,6 +165,9 @@ class Turn(Decision):
         s.quiet_hint = False
         # a failed judge: p(finished) 0, so the turn is answered at the pace's longest wait
         finished = Q.finished(answers)
+        reply = P(answers, "sound").get("reply")
+        if reply is not None:                                       # only a sound: `done` cannot tell "mm-hmm" from "um..."
+            finished = 1.0 if reply >= s.cfg.sound_reply_min else 0.0
         if quiet:                                                   # an order to be quiet is complete by definition:
             go = True                                               # answer it now, not at the pace's longest wait
         elif s.sound_ready() and s.cfg.sound_rule == "and":         # the words' own line; the sound must agree too (on_tick)
@@ -187,6 +192,7 @@ class Turn(Decision):
             act = "listen" if why else "nothing"
         s.ledger.note("decision", what="turn", action=act, finished=round(finished, 3), listen=why)
         if act == "cut_in":
+            s.cut_utt, s.last_move = (s.utt.id if s.utt is not None else -1), time.monotonic()
             await s.respond("cut_in")
         elif why:
             s._spawn(s.listen_in(why))
@@ -236,7 +242,10 @@ class Turn(Decision):
         are answered after Config.sound_wait_ms of quiet. "or": when either does. Read again on every tick: a reading
         comes with each frame of the pause."""
         p, line = s.sound_p(), s.cfg.sound_line()
-        words, sound = bool(j and j["go"]), p is not None and p >= line
+        if p is None:                             # no reading of this pause (the model is loading, slow or failing):
+            return bool(j and j["go"])            # the words decide. Taken for "not finished", every turn waited
+                                                  # Config.sound_wait_ms, as our product once did for a day
+        words, sound = bool(j and j["go"]), p >= line
         if s.cfg.sound_rule == "or":
             go, by = words or sound, ("words" if words else "sound")
         else:

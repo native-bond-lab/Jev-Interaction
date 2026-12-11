@@ -196,7 +196,7 @@ async def test_a_finished_task_waits_until_the_user_changes_context_after_jev_ho
     s.idle_since = time.monotonic() - 2
     await s.tick()
     await settle()
-    assert len(judge.asked) == 2
+    assert len([names for names, _ in judge.asked if "task_report" in names]) == 2
     assert lines(events) == ["It's sunny today.", "The deployment is healthy."]
     assert task.news
     await play_reply(s)
@@ -472,8 +472,8 @@ async def test_a_task_result_arriving_during_user_speech_is_judged_after_the_rep
     assert not lines(events) and s.tasks[0].news and not s.asleep
     s.llm.out = ("It's sunny today.",)
     await s.respond("spoke")
-    assert "has come back" not in s.ledger.turns[-2].data_line
-    assert all("Fixed." not in str(message) for message in s.llm.seen[-1])
+    assert "has come back, not told yet" in s.ledger.turns[-2].data_line   # it knows where its work stands,
+    assert any("Fixed." in str(message) for message in s.llm.seen[-1])     # and chose to answer what was asked
     await play_reply(s)
     await idle(s, ago=2.0)
     await s.tick()
@@ -482,18 +482,20 @@ async def test_a_task_result_arriving_during_user_speech_is_judged_after_the_rep
     assert lines(events) == ["It's sunny today."] and s.tasks[0].news
 
 
-async def test_an_unrelated_reply_does_not_clear_a_task_result_the_user_has_not_heard():
+async def test_a_result_told_along_with_an_answer_is_told_once_it_was_heard():
     s, events, _, ex = make()
     await s.start_task("agent", "fix the login test")
     await settle()
     ex.finish(1, "Fixed.")
     await settle()
     await s.on_segment(Segment("How is the weather?"))
-    s.llm.out = ("It's sunny today.", "/reported 1")
+    s.llm.out = ("It's sunny today. And the login test is fixed.", "/reported 1")
     await s.respond("spoke")
-    assert lines(events) == ["It's sunny today."]
-    assert all("Fixed." not in str(message) for message in s.llm.seen[-1])
-    assert s.tasks[0].news
+    assert lines(events) == ["It's sunny today. And the login test is fixed."]
+    assert any("Fixed." in str(message) for message in s.llm.seen[-1])
+    assert s.tasks[0].news                        # not until they have heard it
+    await play_reply(s)
+    assert not s.tasks[0].news
 
 
 async def test_a_task_report_only_receives_the_result_jev_approved_for_that_reply():
@@ -689,17 +691,72 @@ async def test_it_does_not_sleep_without_a_task_or_when_told_never_to():
     assert not s.asleep
 
 
-async def test_a_companion_on_a_desk_checks_once_then_sleeps_where_a_call_would_be_hung_up():
-    gone = {"turn": {"theirs": 0.9, "ours": 0.1}, "busy": {"busy": 0.1, "not_busy": 0.9}, "bye": {"goodbye": 0.05, "going": 0.95},
-            "gone": {"unanswered": 0.9, "answered": 0.1}}
+async def test_beside_them_all_day_it_never_asks_if_they_are_there_and_steps_back_where_a_call_would_end():
+    gone = {"turn": {"theirs": 0.9, "ours": 0.1}, "busy": {"busy": 0.1, "not_busy": 0.9}, "bye": {"goodbye": 0.9, "going": 0.1},
+            "gone": {"unanswered": 0.1, "answered": 0.9}}
     s, events, judge = scripted_session({**gone, **{k + "__r": v for k, v in gone.items()}}, sleep_when_idle=True)
     s.ledger.agent("Shall I run the tests?")
-    assert "check" in QUIET.allowed(s, {"quiet_s": 12.0})                # it may ask after them ...
+    assert "check" not in QUIET.allowed(s, {"quiet_s": 12.0})            # it is the one that stays: no "are you there?"
     s.spoke_into_quiet = 1
-    assert "check" not in QUIET.allowed(s, {"quiet_s": 12.0})            # ... once in a quiet, not again
-    await s.ask_quiet(30.0)                                              # nobody is answering: a call would end here
+    await s.ask_quiet(30.0)                                              # goodbyes: a call would end here
     assert s.asleep and events[-1] == {"type": "sleep", "why": "quiet"} and not s.hanging_up
     assert not [e for e in events if e["type"] == "line"]                # no goodbye is said
+
+
+async def test_beside_them_all_day_being_told_they_are_busy_steps_it_back_at_once_with_no_words():
+    busy = {"turn": {"theirs": 0.2, "ours": 0.8}, "busy": {"busy": 0.9, "not_busy": 0.1}, "bye": {"goodbye": 0.1, "going": 0.9},
+            "gone": {"unanswered": 0.1, "answered": 0.9}}
+    s, events, judge = scripted_session({**busy, **{k + "__r": v for k, v in busy.items()}}, sleep_when_idle=True)
+    s.ledger.agent("Sure, go ahead.")
+    await s.ask_quiet(2.0)
+    assert s.asleep and not [e for e in events if e["type"] == "line"]
+
+
+async def test_leaving_a_conversation_it_says_a_few_words_once_then_goes_quiet():
+    s, events, judge = scripted_session(sleep_when_idle=True, sleep_after_s=20.0)
+    s.llm.out = ("I'm here when you want me.",)
+    s.stretch_turns, s.quiet_marks = 2, []
+    await idle(s, ago=21.0)
+    await s.tick()
+    await settle()
+    assert lines(events) == ["I'm here when you want me."] and s.settled and not s.asleep
+    await s.on_client({"type": "playback", "state": "playing", "gen": s.gen})
+    await s.on_client({"type": "playback", "state": "idle", "gen": s.gen})
+    s.quiet_marks = [0.0]
+    await s.tick()                                                       # just said: they may still go on with it,
+    assert not s.asleep and not judge.asked                              # and nothing more is said into this quiet
+    s.idle_since = time.monotonic() - s.cfg.settle_grace_s - 0.1
+    await s.tick()
+    assert s.asleep and lines(events) == ["I'm here when you want me."]
+    assert not s.settled and s.stretch_turns == 0
+
+
+async def test_one_question_and_its_answer_or_a_user_at_the_keyboard_ends_without_those_words():
+    s, events, judge = scripted_session(sleep_when_idle=True, sleep_after_s=20.0)
+    s.stretch_turns, s.quiet_marks = 1, []
+    await idle(s, ago=21.0)
+    await s.tick()
+    assert s.asleep and not lines(events)
+
+    s, events, judge = scripted_session(sleep_when_idle=True, sleep_after_s=20.0)
+    s.stretch_turns, s.quiet_marks = 3, []
+    await s.on_client({"type": "typing"})
+    assert QUIET.allowed(s, {"quiet_s": 12.0}) == ["wait"]               # at the keyboard: nothing of its own accord
+    await idle(s, ago=21.0)
+    await s.tick()
+    assert s.asleep and not lines(events)
+
+
+async def test_words_that_break_the_quiet_beside_them_may_be_for_someone_else_and_then_nothing_is_said():
+    s, events, judge = scripted_session(sleep_when_idle=True)
+    s.user_turns = 3
+    assert s._offer_elsewhere()                   # it sits in a room: asked in a conversation as out of a quiet
+    s.asleep = True
+    await s.wake("voice")
+    s._open_utterance()
+    s.utt.segments.append((time.monotonic(), "Dinner is ready, come down."))
+    await s._not_for_me("jev")
+    assert s.asleep and events[-1] == {"type": "sleep", "why": "elsewhere"} and not lines(events)
 
 
 async def test_the_sleep_clock_counts_from_the_last_exchange_not_from_a_line_said_into_the_quiet():
@@ -738,7 +795,7 @@ async def test_the_users_voice_wakes_it_and_the_words_that_woke_it_are_heard():
     assert s.woke == "" and s.utt.text == "How is it going?"
 
 
-async def test_a_noise_wake_gets_a_repeat_prompt_when_asr_returns_no_words():
+async def test_a_sound_that_wakes_it_with_no_words_goes_quiet_again_and_a_sentence_with_none_is_asked_again():
     s, events, judge, ex, heard = await asleep_with_a_task()
     s.speak_language = "zh"
     s.vad.voice = True
@@ -749,18 +806,15 @@ async def test_a_noise_wake_gets_a_repeat_prompt_when_asr_returns_no_words():
     for _ in range(8):                                                   # 1.6 s of quiet: ASR may still be closing the words
         await s.on_audio(FRAME)
     assert not s.asleep and s.utt is None and s.woke == "voice" and not judge.asked
+    s.woke_at = time.monotonic() - s.ASR_WAKE_GRACE_S - 0.1
+    await s.tick()                                                       # a cough, a door: nothing was said to it
+    assert s.asleep and events[-1] == {"type": "sleep", "why": "no words"} and not lines(events) and not judge.asked
 
-    async def all_frames_sent():
-        while len(heard) < 10:
-            await asyncio.sleep(0.001)
-
-    await asyncio.wait_for(all_frames_sent(), timeout=1.0)
-    assert heard == [6400] * 10
-
+    await s.wake("voice")
+    s.voice_since_final = s.ASR_VOICE_MS + 1                             # a sentence's worth of voice, and no words
     s.woke_at = time.monotonic() - s.ASR_WAKE_GRACE_S - 0.1
     await s.tick()
-    assert not s.asleep and not judge.asked
-    assert lines(events)[-1] == "刚才没听清，你再说一遍？"
+    assert not s.asleep and lines(events) == ["刚才没听清，你再说一遍？"]
 
 
 async def test_a_task_coming_back_wakes_it_but_jev_can_hold_the_result():
@@ -820,7 +874,7 @@ async def test_words_like_a_status_question_are_the_models_to_answer_once_nothin
     assert T.status_answer("帮我查一下部署的状态", s.tasks, "zh") is None
 
 
-async def test_a_result_already_told_stays_in_front_of_the_responder_and_an_untold_one_does_not():
+async def test_results_told_and_untold_are_both_in_front_of_the_responder():
     s, _, _, ex = make()
     await s.start_task("agent", "first")
     await s.start_task("agent", "second")
@@ -831,11 +885,11 @@ async def test_a_result_already_told_stays_in_front_of_the_responder_and_an_unto
     s.tasks[0].news = False                       # told; the second is still news
     s.llm.out = ("It was the first one.",)
 
-    await s.respond("lead")
+    await s.respond("spoke")                      # an answer to them, about something else
 
     visible = "\n".join(str(message) for message in s.llm.seen[-1])
     assert "First result." in visible
-    assert "Second result." not in visible
+    assert "Second result." in visible and '2 agent "second" has come back, not told yet' in visible   # where it stands
 
 
 async def test_a_report_heard_to_its_end_is_told_even_when_its_idle_arrives_after_a_newer_reply_began():
@@ -854,3 +908,297 @@ async def test_a_report_heard_to_its_end_is_told_even_when_its_idle_arrives_afte
 
     assert not s.tasks[0].news
     assert gen not in s.pending_task_reports
+
+
+# ---------------------------------------------------------------------- a word of its own about their session
+WORTH = {"remark": {"worth_saying": 0.9, "routine": 0.1}, "remark__r": {"worth_saying": 0.9, "routine": 0.1}}
+ROUTINE = {"remark": {"worth_saying": 0.1, "routine": 0.9}, "remark__r": {"worth_saying": 0.1, "routine": 0.9}}
+
+
+async def beside(answers, said=()):
+    s, events, judge = scripted_session(answers, sleep_when_idle=True)
+    s.llm.out = tuple(said)
+    s.quiet_marks = []
+    await idle(s, ago=61.0)
+    await s.tick()
+    assert s.asleep
+    return s, events, judge
+
+
+async def test_beside_them_something_worth_saying_in_their_session_is_said_once_the_work_pauses():
+    s, events, judge = await beside(WORTH, said=("The tests are red: two of them.",))
+    s.observe('they typed to Claude Code: "run the tests"')
+    await s.tick()
+    await settle()
+    assert not lines(events) and not judge.asked                         # work under way is not a moment for it
+    s.observe('Claude Code finished and wrote: "2 of 40 tests fail."', pause=True)
+    await s.tick()
+    await settle()
+    assert lines(events) == ["The tests are red: two of them."]
+    assert "2 of 40 tests fail." in "\n".join(str(m) for m in s.llm.seen[-1])   # the responder read what happened
+    assert not s.seen and s.remarks_unanswered == 1 and s.remark_at > time.monotonic() + 60
+
+
+async def test_routine_work_in_their_session_is_left_for_them_to_read():
+    s, events, judge = await beside(ROUTINE, said=("Never said.",))
+    s.observe('Claude Code finished and wrote: "Renamed the variable."', pause=True)
+    await s.tick()
+    await settle()
+    assert judge.asked and not lines(events) and s.asleep and s.remarks_unanswered == 0
+
+
+async def test_the_responder_may_read_what_happened_and_say_nothing():
+    s, events, judge = await beside(WORTH, said=())
+    s.observe('Claude Code finished and wrote: "Done."', pause=True)
+    await s.tick()
+    await settle()
+    assert not lines(events) and s.asleep and s.remarks_unanswered == 0
+    assert not [e for e in events if e["type"] == "error"]
+
+
+async def test_words_of_its_own_they_let_pass_come_less_often_and_then_not_at_all_until_they_speak():
+    s, events, judge = await beside(WORTH, said=("One.",))
+    for expected in (1, 2):
+        s.observe(f'Claude Code finished and wrote: "result {expected}"', pause=True)
+        s.remark_at = 0.0
+        await s.tick()
+        await settle()
+        await s.on_client({"type": "playback", "state": "playing", "gen": s.gen})
+        await s.on_client({"type": "playback", "state": "idle", "gen": s.gen})
+        assert s.remarks_unanswered == expected
+    assert s.remark_at > time.monotonic() + 2 * s.cfg.remark_gap_s - 5   # the second one doubled the wait
+    said = len(lines(events))
+    s.observe('Claude Code finished and wrote: "result 3"', pause=True)
+    s.remark_at = 0.0
+    await s.tick()
+    await settle()
+    assert len(lines(events)) == said                                    # two let pass: none until they speak
+
+
+async def test_with_their_kept_print_a_colleagues_voice_does_not_wake_it_and_theirs_does(tmp_path):
+    from jev_interaction.testing import FakeEmbedder
+    from jev_interaction.voiceprint import Voiceprint
+    emb = FakeEmbedder()
+    mine, theirs = b"\x01" * 6400, b"\x05" * 6400                       # FakeEmbedder: the first byte is whose voice
+    kept = Voiceprint()
+    for k in range(3):
+        kept.add(-1 - k, emb.embed(mine * 5), -20.0)
+    kept.save(tmp_path / "voiceprint.npz")
+
+    s, events, judge, ex, heard = await asleep_with_a_task()
+    s.embedder = emb
+    assert s.voiceprint.load(tmp_path / "voiceprint.npz") and s.voiceprint.owner
+    s.vad.voice = True
+    for _ in range(8):                                                   # a colleague talks beside them
+        await s.on_audio(theirs)
+    assert s.asleep and not heard and not any(e.get("type") == "wake" for e in events)
+    s.vad.voice = False
+    for _ in range(7):
+        await s.on_audio(FRAME)
+    s.vad.voice = True
+    for _ in range(5):                                                   # a second of their own voice
+        await s.on_audio(mine)
+    assert not s.asleep and {"type": "wake", "why": "voice"} in events
+
+
+async def test_a_voice_that_only_sounds_a_little_like_theirs_gets_a_second_look_before_it_wakes(tmp_path):
+    import numpy as np
+
+    from jev_interaction.voiceprint import Voiceprint
+
+    class Alike:                                                         # every clip: halfway between theirs and not
+        ready, same, other = True, 0.5, 0.3
+
+        def warm(self): ...
+
+        def embed(self, pcm):
+            v = np.zeros(8, dtype=np.float32)
+            v[0], v[1] = (1.0, 0.0) if pcm[0] == 1 else (0.4, 0.9)       # cosine with theirs about 0.41: unknown
+            return v / np.linalg.norm(v)
+    kept = Voiceprint(same=0.5, other=0.3)
+    for k in range(3):
+        kept.add(-1 - k, Alike().embed(b"\x01" * 32000), -20.0)
+    kept.save(tmp_path / "voiceprint.npz")
+    s, events, judge, ex, heard = await asleep_with_a_task()
+    s.embedder = Alike()
+    s.voiceprint = Voiceprint(same=0.5, other=0.3)
+    assert s.voiceprint.load(tmp_path / "voiceprint.npz")
+    s.vad.voice = True
+    for _ in range(15):                                                  # three seconds of a colleague who sounds alike
+        await s.on_audio(b"\x05" * 6400)
+    checks = [r for r in s.rec.rows if r.get("what") == "wake check"] if hasattr(s.rec, "rows") else None
+    assert checks is None or [c["again"] for c in checks][:2] == [False, True]
+    assert not s.asleep                                                  # still unsure after two looks: it wakes, and
+                                                                         # who the words are for is Jev's to say
+
+
+def test_a_kept_print_is_not_pushed_out_or_taught_by_what_a_call_hears(tmp_path):
+    import numpy as np
+
+    from jev_interaction.voiceprint import ENROLL_MAX, Voiceprint
+    a = np.eye(8, dtype=np.float32)
+    kept = Voiceprint()
+    kept.add(-1, a[0], -20.0)
+    kept.add(-2, a[0], -20.0)
+    kept.save(tmp_path / "v.npz")
+    vp = Voiceprint()
+    assert vp.load(tmp_path / "v.npz") and vp.owner
+    for uid in range(1, ENROLL_MAX + 6):
+        vp.add(uid, a[0], -20.0)
+    assert [e[0] for e in vp.entries][:2] == [-1, -2] and len(vp.entries) == ENROLL_MAX + 2
+    assert not Voiceprint().load(tmp_path / "missing.npz")
+
+
+async def test_the_first_call_on_their_machine_asks_to_hear_them_and_keeps_the_voice_it_then_answers(tmp_path):
+    from types import SimpleNamespace
+
+    from jev_interaction.testing import FakeEmbedder, scripted_session
+    from jev_interaction.voiceprint import Voiceprint
+    path = tmp_path / "voiceprint.npz"
+    s, events, judge = scripted_session(embedder=FakeEmbedder(), owner_print=path)
+    assert s.meeting
+    await s.start()
+    await settle()
+    assert any("do not know their voice yet" in t.text for t in s.ledger.turns)       # the greeting asks them to talk
+    await s._meet(SimpleNamespace(audio=b"\x01" * 32000 * 5))                          # five seconds: not enough yet
+    assert s.meeting and not path.exists()
+    await s._meet(SimpleNamespace(audio=b"\x01" * 32000 * 4))
+    assert not s.meeting and s.voiceprint.owner and {"type": "voiceprint", "state": "kept"} in events
+    assert any("you know their voice now" in t.text for t in s.ledger.turns)
+    again = Voiceprint()
+    assert again.load(path) and again.owner                                            # the next call knows them at once
+    s2, _, _ = scripted_session(embedder=FakeEmbedder(), owner_print=path)
+    assert not s2.meeting
+
+
+async def beside_owner_speaking(tmp_path):
+    """A desk session with its owner's kept print (FakeEmbedder voice 1), in the middle of a line."""
+    from jev_interaction.testing import FakeEmbedder, scripted_session
+    from jev_interaction.voiceprint import Voiceprint
+    emb = FakeEmbedder()
+    kept = Voiceprint()
+    for k in range(3):
+        kept.add(-1 - k, emb.embed(b"\x01" * 32000), -20.0)
+    kept.save(tmp_path / "voiceprint.npz")
+    s, events, judge = scripted_session(embedder=emb, owner_print=tmp_path / "voiceprint.npz", sleep_when_idle=True,
+                                         beside_stop_ms=600)
+    stops = []
+
+    async def stop_line():
+        stops.append(s.utt.over_ms)
+    s._stop_line = stop_line
+    s.speaking, s.vad.voice = True, True
+    return s, stops
+
+
+async def test_beside_its_owner_their_voice_over_its_line_stops_it_before_any_words(tmp_path):
+    s, stops = await beside_owner_speaking(tmp_path)
+    for _ in range(2):
+        await s.on_audio(b"\x01" * 6400)                                 # 400 ms of their voice: not yet
+    await settle()
+    assert not stops
+    for _ in range(2):
+        await s.on_audio(b"\x01" * 6400)                                 # enough of it to tell whose: stopped, with no
+        await asyncio.sleep(0.03)                                        # words heard and Jev not asked
+    assert stops and stops[0] <= 800 and s.stopping
+
+
+async def test_beside_its_owner_a_colleagues_voice_over_its_line_does_not_stop_it(tmp_path):
+    s, stops = await beside_owner_speaking(tmp_path)
+    for _ in range(5):
+        await s.on_audio(b"\x05" * 6400)                                 # a second of someone else's voice
+    await asyncio.sleep(0.05)
+    assert not stops and not s.stopping
+
+
+async def test_whoever_speaks_sees_where_its_work_stands_and_can_mark_a_result_told_on_any_line():
+    s, _, _, ex = make()
+    await s.start_task("agent", "look at the background jobs")
+    await settle()
+    ex.finish(1, "Nine sessions, all idle.")
+    await settle()
+    s.llm.out = ("That is the story. And the check is back: nine sessions, all idle.", "/reported 1")
+    await s.respond("lead", quiet_s=20.0)         # speaking into a quiet of its own accord, the result in front of it
+    visible = "\n".join(str(message) for message in s.llm.seen[-1])
+    assert "Nine sessions, all idle." in visible and "has come back, not told yet" in visible
+    await play_reply(s)
+    assert not s.tasks[0].news                    # told in its own words, marked, and not brought up again
+
+
+async def test_a_result_told_without_being_marked_is_recognized_from_the_line_and_one_only_mentioned_is_not():
+    for told, news in ((0.95, False), (0.1, True)):
+        s, _, judge, ex = make({"told": {"told": told, "not_told": 1 - told}})
+        await s.start_task("agent", "look at the background jobs")
+        await settle()
+        ex.finish(1, "Nine sessions, all idle.")
+        await settle()
+        s.llm.out = ("The check is back: nine sessions, all idle.",) if not news else ("Here is a story.",)
+        await s.respond("lead", quiet_s=20.0)
+        await play_reply(s)
+        await settle()
+        assert any(names == {"told"} for names, _ in judge.asked)
+        assert s.tasks[0].news is news
+
+
+def test_an_even_answer_does_not_hold_back_a_result_they_asked_for():
+    from jev_interaction.decisions import report
+    ask = lambda w, m: {"task_report": {"probabilities": {"still_waiting": w, "moved_on": m}}}
+    assert report.should_report(ask(0.455, 0.545)) and not report.should_report(ask(0.02, 0.98))
+    assert not report.should_report({})
+
+
+async def test_meeting_for_the_first_time_they_introduce_themselves_and_the_name_is_kept_for_later_calls(tmp_path):
+    from jev_interaction.testing import FakeEmbedder, scripted_session
+    path = tmp_path / "voiceprint.npz"
+    s, events, judge = scripted_session(embedder=FakeEmbedder(), owner_print=path)
+    await s.start()
+    await settle()
+    assert any("ask what to call them" in t.text for t in s.ledger.turns)              # both sides of an introduction
+    s.ledger.user("你好，叫我 Adam 就行。", "")
+    s.llm.out = ("NONE",)
+    await s._learn_name()
+    assert not s.owner_name and not (tmp_path / "owner.json").exists()                 # nothing said yet: nothing kept
+    s.llm.out = ("Adam",)
+    await s._learn_name()
+    assert s.owner_name == "Adam" and "asked to be called Adam" in s.system
+    from jev_interaction.judge import state as S
+    assert "The user is called Adam." in S.header(s.p, s.pace, s.ledger, 4, 200, "", s.owner_name)
+    s2, _, _ = scripted_session(embedder=FakeEmbedder(), owner_print=path)
+    assert s2.owner_name == "Adam" and "asked to be called Adam" in s2.system          # the next call knows who it is beside
+
+
+def test_a_kept_print_keeps_learning_and_tells_apart_someone_who_sounds_alike(tmp_path):
+    import numpy as np
+
+    from jev_interaction.voiceprint import Voiceprint
+
+    def v(*xs):
+        a = np.array(xs + (0.0,) * (8 - len(xs)), dtype=np.float32)
+        return a / np.linalg.norm(a)
+    path = tmp_path / "voiceprint.npz"
+    vp = Voiceprint(same=0.5, other=0.3)
+    vp.owner = True
+    for k in range(3):
+        vp.add(-1 - k, v(1.0), -20.0)
+    vp.save(path)
+
+    alike = v(0.55, 0.83)                                    # a colleague: 0.55 with theirs, over the line
+    assert vp.judge(alike, None, 3000)["label"] == "caller"
+    vp.not_theirs(v(0.5, 0.86))                              # ... once heard saying words that were not for the agent
+    assert vp.judge(alike, None, 3000)["label"] == "other"
+    assert vp.judge(v(1.0, 0.3), None, 3000)["label"] == "caller"      # their own voice is still theirs
+    mine_today = v(0.8, 0.0, 0.6)
+    vp.learn(mine_today, 0.8)
+    for _ in range(3):
+        vp.learn(v(0.8, 0.0, 0.6), 0.45)                     # a thin print takes a voice nearer theirs than not ...
+    assert len(vp.learned) == 3
+    vp.learn(v(0.52, 0.0, 0.85), 0.45)                       # ... and with six voices it wants to be sure
+    assert len(vp.learned) == 3
+    vp.save(path)
+
+    again = Voiceprint(same=0.5, other=0.3)
+    assert again.load(path) and len(again.others) == 1 and len(again.entries) == 6
+    assert again.judge(alike, None, 3000)["label"] == "other"
+    again.not_theirs(mine_today)                             # their own voice put down as someone else's by mistake
+    again.learn(v(0.82, 0.0, 0.57), 0.9)                     # ... is taken back by a sentence surely theirs
+    assert len(again.others) == 1

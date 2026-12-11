@@ -10,7 +10,8 @@
             "timeout": 5,
             "input": {
               "event": "UserPromptSubmit",
-              "prompt": "${prompt}"
+              "prompt": "${prompt}",
+              "session_id": "${session_id}"
             }
           }
         ]
@@ -114,8 +115,16 @@
             "timeout": 5,
             "input": {
               "event": "Stop",
-              "last_assistant_message": "${last_assistant_message}"
+              "last_assistant_message": "${last_assistant_message}",
+              "session_id": "${session_id}"
             }
+          },
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/wait.mjs\"",
+            "asyncRewake": true,
+            "rewakeMessage": "Voice interaction",
+            "timeout": 43200
           }
         ]
       }

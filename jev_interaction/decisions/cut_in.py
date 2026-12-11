@@ -21,7 +21,10 @@ class CutIn(Decision):
     policy = "cut_in"
 
     def ready(self, s, ctx):
-        return s.utt is not None and s.utt.speech_ms >= 1500
+        import time
+        return (s.utt is not None and s.utt.speech_ms >= 1500 and not s.safe_hold and s.utt.id != s.cut_utt
+                and time.monotonic() - s.last_move >= s.MOVE_COOLDOWN_S)     # once to an utterance, and not on the heels
+                                                                             # of another move
 
     def wanted(self, s, ctx) -> bool:
         """Is cutting in open right now: a pace that allows it, and the user has been talking a while."""

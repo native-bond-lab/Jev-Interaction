@@ -13,6 +13,7 @@ events. Audio for the agent's lines is fetched over HTTP.
 | `{"type": "heard", "gen": 7, "text": "..."}` | after `stop`: what was actually played of the reply the last `line` belonged to (its `gen`): the lines that played to the end and the part of the one that was playing, joined by newlines; `""` when none of it played. Without `gen` the text replaces the last reply, and an empty text is ignored |
 | `{"type": "sleep"}` | put the session to sleep now (a key, a click): nothing is asked of Jev and no audio goes to the recognizer until the caller's voice, a background task's news or `wake`. Ignored while anyone has the floor |
 | `{"type": "wake"}` | wake it |
+| `{"type": "typing"}` | the user is writing to it instead of speaking: nothing is said into the quiet for `Config.typing_hold_s` |
 
 ## Server → client
 

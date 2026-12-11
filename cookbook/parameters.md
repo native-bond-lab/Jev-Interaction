@@ -120,6 +120,16 @@ none of them has been tuned on recorded calls yet.
 | `sleep_when_idle` | False | for a companion that stays on all day, not a phone call: it sleeps after `sleep_after_s` with no task either, checks on the user at most once in a quiet, and goes to sleep where a call would be hung up |
 | `wake_voice_ms` | 400 | asleep, this much voice in a row wakes it. A sound with no words after it puts it back to sleep, with nothing asked |
 | `sleep_preroll_ms` | 1200 | asleep, the last of the audio is kept this far back and heard on waking, so the words that woke it are not lost |
+| `beside_stop_ms` | 0 | beside its owner, with their kept voiceprint: this much of their voice over its line stops the line at once, before any words are made out or Jev is asked; a voice that is clearly someone else's does not. 0: off (a laugh would stop a story) |
+| `sound_reply_min` | 0.5 | the user's utterance is only a sound ("mm-hmm", "嗯", "um..."): Jev is asked what it is (their reply / the start of something / nothing meant for the agent), and at this much `reply` the agent takes it up; less, and it goes on listening |
+| `elsewhere_min` | 0.7 | who the words are for, asked beside the turn and floor questions when `not_for_me` is on and always when beside the user all day (`sleep_when_idle`): Jev this sure they are said to someone else, and they are not answered and not kept. The state carries what the voiceprint made of the voice |
+| `listen_facts` | False | a listening sound that could be left out: ask Jev where the user is in what they are saying (a point a listener reacts to / stopped partway and looking for how to go on / in full flow) and whether they ask or tell; a call server run for a harness turns it on |
+| `listen_sound_min` | 0.5 | with `listen_facts`: a sound is made when the facts are this sure it belongs (a point, or a thought left hanging while they are quiet, and nothing asked) |
+| `user_clock` | "" | the moment on the user's clock, told to the responder at pickup and every half hour: `local` (this machine's clock), an IANA zone, empty = not told; a call server run for a harness uses `local` (`JEV_USER_CLOCK`) |
+| `floor_facts` | False | both talking at once: ask Jev what the user's words are (reaction / stop / question / backtalk) and let the pace turn the likeliest into the one thing done; a call server started for a harness turns it on (`JEV_FLOOR=actions` for the older question) |
+| `settle_grace_s` | 5.0 | beside the user all day (`sleep_when_idle`): after the few words it says on stepping back from a conversation, this long for them to go on with it before it is quiet |
+| `typing_hold_s` | 30.0 | they typed to the harness this recently: nothing is said into the quiet of its own accord |
+| `remark_gap_s` | 120.0 | beside the user all day: at least this long between two things it says of its own accord about their session; doubled for each one they let pass, none after two left unanswered until they speak |
 
 While a task is unfinished the call is not hung up.
 

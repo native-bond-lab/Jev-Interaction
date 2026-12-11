@@ -77,7 +77,8 @@ class Quiet(Decision):
     policy = "quiet"
 
     async def on_tick(self, s, now):
-        if s.utt is None and not s.speaking and not s.generating and s.quiet_marks and not s.asleep:
+        if (s.utt is None and not s.speaking and not s.generating and s.quiet_marks and not s.asleep
+                and not s.settled):               # it has stepped back: the quiet is theirs until they speak
             quiet_s = now - s.idle_since
             if quiet_s >= s.quiet_marks[0]:
                 s.quiet_marks.pop(0)
@@ -94,6 +95,8 @@ class Quiet(Decision):
         return B.quiet_state(text, m.agent_line, said[-1] if said else "", m.quiet_s, m.spoke_into_quiet, s.pace)
 
     def allowed(self, s, ctx):
+        if s.safe_hold:                        # the safe word: nothing is said until they speak again
+            return ["wait"]
         if s.quiet_mode():                     # they asked for quiet: the silence is theirs, nothing is said into it
             return ["wait"]
         if not lead_enabled():                 # a companion on a desk: nothing is said into a silence of its own accord
@@ -102,8 +105,11 @@ class Quiet(Decision):
             return ["wait"]
         out = allowed(ctx["quiet_s"], s.spoke_into_quiet, lead_after_s=s.params().lead_after_s,
                       check_after_s=s.cfg.check_min_quiet_s, hangup_after_s=s.cfg.hangup_min_quiet_s)
-        if s.cfg.sleep_when_idle:              # on a desk all day: it may ask after them once in a quiet, not again; and
-            return [x for x in out if x != "check" or not s.spoke_into_quiet]   # "the call has ended" puts it to sleep
+        if s.cfg.sleep_when_idle:              # beside them all day: it never asks whether they are still there (it is
+            if s.typing() or s.last_kind == "remark":   # the one that stays), says nothing while they are at the
+                return ["wait"]                # keyboard or after a word of its own they let pass, and "the call has
+                                               # ended" steps it back instead of hanging up
+            return [x for x in out if x != "check"]
         return [x for x in out if x != "hang_up"] if s.open_tasks() else out
 
     def current(self, s, ctx):
@@ -114,9 +120,11 @@ class Quiet(Decision):
         ps = probs(B.merge(answers), long=quiet_s >= s.cfg.check_min_quiet_s, may_hang_up="hang_up" in self.allowed(s, ctx))
         choice = self.choose(s, {"quiet": {"probabilities": ps}}, "quiet", ctx)
         await s.send(type="decision", what="quiet", action=choice, quiet_s=round(quiet_s, 1), probs=ps)
-        if choice == "hang_up" and s.cfg.sleep_when_idle:      # nobody is answering: asleep until their voice
-            await s.sleep("quiet")
-            return
+        if s.cfg.sleep_when_idle:
+            busy = P(B.merge(answers), "busy")
+            if choice == "hang_up" or busy.get("busy", 0.0) > busy.get("not_busy", 1.0):
+                await s.sleep("quiet")         # goodbyes, or they said they are off to something: it steps back at
+                return                         # once, with no more words, and is there when they next speak
         if choice in LINES:
             s.spoke_into_quiet += 1
             s.hanging_up = choice == "hang_up"

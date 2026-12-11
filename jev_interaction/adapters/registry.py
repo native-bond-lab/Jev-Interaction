@@ -104,6 +104,8 @@ def selected(kind: str) -> str | None:
         return (os.getenv(SELECTOR[kind]) or "").strip().lower() or default or DEFAULT[kind]
     if kind in OPTIONAL:
         name, default = OPTIONAL_SELECTOR[kind]
+        if kind == "voiceprint" and _installed("sherpa_onnx") and not _installed("speechbrain"):
+            default = "sherpa"                    # the light one, where the heavy one is not installed
         v = (os.getenv(name) or "").strip().lower() or default
         return None if v in ("off", "0", "false", "no") else default if v in ("on", "1", "true", "yes") else v
     return DEFAULT[kind]
@@ -342,6 +344,7 @@ register("judge", "jev", _jev, [
     # another service that speaks the same protocol (cookbook/stacks.md): its endpoint, and any header it asks for
     Setting("JEV_URL", "Endpoint", "接口地址", default="https://api.typesafe.ai/v1/systemone"),
     Setting("JEV_HEADERS", "Extra request headers (JSON)", "额外请求头（JSON）", hint='{"header-name": "value"}'),
+    Setting("JEV_PROXY", "Reached through: (direct) | a proxy URL", "走哪里：（直连）| 代理地址", hint="http://127.0.0.1:1087"),
     Setting("JEV_TURN_QUESTION", "End-of-turn wording: engine | last_words", "「说完没」的问法：engine | last_words", default="engine"),
     Setting("JEV_PROVIDER", "Question wording for: jev | bailian", "问法按哪家法官：jev | bailian", default="jev")],
     label="Jev", docs="console.typesafe.ai")
@@ -357,7 +360,9 @@ register("llm", "openai-compatible", _openai_compat, [
     Setting("LLM_BASE_URL", "Endpoint (OpenAI-compatible)", "接口地址（兼容 OpenAI）", required=True),
     Setting("LLM_API_KEY", "API key", "密钥", secret=True, required=lambda: not _local_llm()),
     Setting("LLM_MODEL", "Model", "模型", required=True),
-    Setting("LLM_TEMPERATURE", "Temperature", "温度", default="0.7")], label="OpenAI-compatible")
+    Setting("LLM_TEMPERATURE", "Temperature", "温度", default="0.7"),
+    Setting("LLM_PROXY", "Reached through: (system) | direct | a proxy URL", "走哪里：（系统）| direct | 代理地址",
+            hint="http://127.0.0.1:1087")], label="OpenAI-compatible")
 register("llm", "claude-code", _claude_code, [
     Setting("JEV_FAST_MODEL", "Fast model for talking (a Claude Code model: haiku, sonnet, ...)", "说话用的快模型（Claude Code 的模型：haiku、sonnet…）",
             required=True)], label="Claude Code's own model")
@@ -371,7 +376,9 @@ register("asr", "dashscope", _paraformer, [
     label="Paraformer (Alibaba Cloud Bailian)", **DASHSCOPE)
 register("tts", "elevenlabs", _eleven_tts, [
     ELEVEN_KEY, Setting("TTS_VOICE_ID", "Voice ID", "音色 ID", required=True, hint="elevenlabs.io/app/voice-library"),
-    Setting("ELEVENLABS_TTS_MODEL", "Model", "模型", default="eleven_v4_turbo")], label="ElevenLabs", speech=_eleven_style, **ELEVEN)
+    Setting("ELEVENLABS_TTS_MODEL", "Model", "模型", default="eleven_v4_turbo"),
+    Setting("TTS_PROXY", "Reached through: (system) | direct | a proxy URL", "走哪里：（系统）| direct | 代理地址",
+            hint="direct")], label="ElevenLabs", speech=_eleven_style, **ELEVEN)
 register("tts", "dashscope", _cosyvoice, [
     DASHSCOPE_KEY, Setting("DASHSCOPE_TTS_VOICE", "Voice", "音色", default="longxiaochun_v2"),
     Setting("DASHSCOPE_TTS_MODEL", "Model", "模型", default="cosyvoice-v2")], label="CosyVoice (Alibaba Cloud Bailian)", **DASHSCOPE)
@@ -449,3 +456,14 @@ def _ecapa(**_):
 
 register("sound", "smart-turn", _smart_turn, label="SmartTurn v3.2")
 register("voiceprint", "ecapa", _ecapa, label="ECAPA-TDNN (speechbrain)")
+
+
+def _sherpa_speaker(**_):
+    """CAM++ speaker embeddings on sherpa-onnx, no torch: `pip install "jev-interaction[speaker]"`. None without it."""
+    if not _installed("sherpa_onnx"):
+        return None
+    from .sherpa_speaker import SherpaSpeakerEmbedder
+    return SherpaSpeakerEmbedder()
+
+
+register("voiceprint", "sherpa", _sherpa_speaker, label="CAM++ (sherpa-onnx)")

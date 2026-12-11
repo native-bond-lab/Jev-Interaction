@@ -119,6 +119,24 @@ class Config:
                                        # sleep_after_s with no task either, checks on the user at most once in a quiet,
                                        # and goes to sleep where a call would be hung up
     wake_voice_ms: int = 400           # asleep, this much voice in a row wakes it
+    listen_facts: bool = False         # a listening sound that could be left out: ask where the user is in what they are
+                                       # saying (a point reached / looking for how to go on / in full flow) and whether
+                                       # they ask or tell, as our product does, in place of "would the agent let one slip in"
+    listen_sound_min: float = 0.5      # ... and make one when those facts are this sure it belongs
+    user_clock: str = ""               # the moment on the user's clock, told to the responder when the call is picked up
+                                       # and every half hour after: "local" (this machine's clock), an IANA zone, "" = not told
+    floor_facts: bool = False          # both talking: ask what the user's words are (reaction / stop / question / backtalk)
+                                       # and let the pace turn the likeliest into the one thing done, as our product does;
+                                       # False: the older question that mixes what they do with what the agent does
+    beside_stop_ms: int = 0            # beside its owner (a kept print): this much of their voice over its line stops the
+                                       # line at once, before any words are made out (a call waits for 1200 ms, or for Jev). 0: off
+    settle_grace_s: float = 5.0        # beside the user all day (sleep_when_idle): after the few words it says on stepping
+                                       # back from a conversation, this long for them to go on with it before it is quiet
+    remark_gap_s: float = 120.0        # beside them all day: at least this long between two things it says of its own
+                                       # accord about their session; doubled for each one they let pass, and after
+                                       # two in a row left unanswered it says none until they speak
+    typing_hold_s: float = 30.0        # they typed to the harness this recently: they are here and at the keyboard, so
+                                       # nothing is said into the quiet of its own accord
     sleep_preroll_ms: int = 1200       # asleep, the last of the audio is kept this far back and heard on waking, so the
                                        # words that woke it are not lost
     task_report_after_s: float = 1.0   # a task's news is checked against the current topic once the line has been quiet
@@ -140,6 +158,8 @@ class Config:
                                        # other). eot-bench v1.0 at 2% cut-offs with "and": en 0.40, zh 0.82
     words_min: float = 0.8             # the words' line while the sound has a say (eot-bench: en 0.81, zh 0.91); words alone go
                                        # by the end_of_turn policy
+    sound_reply_min: float = 0.5       # an utterance that is only a sound ("mm-hmm", "um..."): Jev this sure it is their reply
+                                       # and the agent takes it up; less, and it goes on listening
     sound_wait_ms: int = 2000          # words judged finished and the sound still says no: answered anyway after this much quiet
 
     # the caller's voiceprint (voiceprint.py), used when the session has an embedder (pip install "jev-interaction[voiceprint]")
@@ -149,6 +169,8 @@ class Config:
     voice_enroll_ms: int = 2000        # an answered utterance at least this long teaches the print
 
     # tested knobs, off by default (README: "Tested knobs")
+    elsewhere_min: float = 0.7         # who the words are for (not_for_me; always asked beside the user all day): Jev this
+                                       # sure they are for someone else, and they are neither answered nor kept
     not_for_me: bool = False           # a "not said to me" choice in the turn and floor questions; picked, the words are
                                        # someone else's and are not answered; never offered before the first answer
     far_db: float | None = None        # a voice this many dB under the caller's answered words is someone else's (tested at 10;

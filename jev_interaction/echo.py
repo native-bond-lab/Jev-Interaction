@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+import os
 import threading
 
 import numpy as np
@@ -80,8 +81,11 @@ def make_echo_processor():
             'Local speaker-and-microphone audio needs WebRTC echo cancellation. '
             'Install it with: pip install "jev-interaction[local]"'
         ) from exc
+    # JEV_LOCAL_NS=1: WebRTC's own noise suppression on the same pass (steady noise: a fan, an air conditioner). Off
+    # until it has been compared on recorded calls: a recognizer trained on noisy speech can lose words to it.
+    suppress = (os.getenv("JEV_LOCAL_NS") or "").strip().lower() in ("1", "true", "yes", "on")
     return AudioProcessor(sample_rate=INPUT_RATE, num_channels=1, echo_cancellation=True,
-                          noise_suppression=False, auto_gain_control=False, stream_delay_ms=60)
+                          noise_suppression=suppress, auto_gain_control=False, stream_delay_ms=60)
 
 
 def cancel_echo(processor, near_pcm: bytes, far_pcm: bytes) -> bytes:

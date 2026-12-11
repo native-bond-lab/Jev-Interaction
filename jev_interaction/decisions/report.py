@@ -41,6 +41,27 @@ def probabilities(answers: dict) -> dict[str, float]:
 
 
 def should_report(answers: dict) -> bool:
-    """An unavailable or uncertain judge cannot authorize an unsolicited report."""
+    """They asked for this result, so it is told unless Jev is sure they have moved on (REPORT_LINE): an even answer
+    is not a reason to sit on it (0.455 held one back while the user waited). A judge that gave no answer at all
+    authorizes nothing."""
     p = probabilities(answers)
-    return p.get("still_waiting", 0.0) >= REPORT_LINE and p.get("still_waiting", 0.0) > p.get("moved_on", 0.0)
+    return bool(p) and p.get("moved_on", 0.0) < REPORT_LINE
+
+
+TOLD_LINE = 0.5
+
+
+def told_question() -> dict:
+    """Did the line just said tell them this result? A fact about the line, so that whoever writes it does not have to
+    mark its own work (asked to add `/reported`, it told the result every time and marked it one time in six)."""
+    return {"told": {
+        "type": "choice", "instructions": (
+        "Look only at `agent_line`, what the agent just said aloud, and `task_result`, what a background task found. "
+        "Did the line tell the user that result?"), "criteria": {
+            "told": "yes: the line gives what the task found, in its own words or in part",
+            "not_told": ("no: the line is about something else, or only mentions that the task exists, is running or has "
+                         "finished, without saying what it found")}}}
+
+
+def was_told(answers: dict) -> bool:
+    return P(answers, "told").get("told", 0.0) >= TOLD_LINE
