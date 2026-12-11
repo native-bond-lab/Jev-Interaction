@@ -1441,3 +1441,55 @@ async def test_only_a_sound_is_taken_up_when_it_is_their_reply_and_waited_out_wh
             await asyncio.sleep(0)
         assert any("sound" in names for names, _ in judge.asked)
         assert s.judged["go"] is go and s.judged["finished"] == (1.0 if go else 0.0)
+
+
+async def test_the_recognizer_repeating_the_words_being_answered_does_not_cancel_the_reply():
+    from jev_interaction.utterance import Utterance
+
+    s, events, _ = make({})
+    started, go = asyncio.Event(), asyncio.Event()
+
+    class WaitingResponder:
+        async def lines(self, messages, max_tokens=160):
+            started.set()
+            await go.wait()
+            yield "Here I am."
+
+    s.llm = WaitingResponder()
+    s.utt = Utterance(1, time.monotonic(), [(0.0, "哎，人呢？")])
+    response = s._spawn(s.respond("spoke"))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    await s.on_segment(Segment("哎，人呢？"))                             # the same sentence, closed once more
+    await s.on_segment(Segment("人呢", final=False))                      # ... and a piece of it, as words so far
+    await asyncio.sleep(0.05)
+    assert not response.cancelled() and not any(e["type"] == "stop" for e in events)
+    go.set()
+    await asyncio.wait_for(response, timeout=1.0)
+    assert any(e["type"] == "line" and e["text"] == "Here I am." for e in events)
+
+
+async def test_words_while_a_reply_is_being_written_go_to_jev_and_only_a_stop_or_their_own_matter_drops_it():
+    from jev_interaction.utterance import Utterance
+
+    for fact, dropped in (({"reaction": 0.95, "stop": 0.02}, False), ({"stop": 0.96, "reaction": 0.02}, True)):
+        s, events, judge = scripted_session({"floor": fact}, floor_facts=True)
+        started = asyncio.Event()
+
+        class WaitingResponder:
+            def __init__(self, began):
+                self.began = began
+
+            async def lines(self, messages, max_tokens=160):
+                self.began.set()
+                await asyncio.Future()
+                yield "never"
+
+        s.llm = WaitingResponder(started)
+        s.utt = Utterance(1, time.monotonic(), [(0.0, "Tell me about the build.")])
+        response = s._spawn(s.respond("spoke"))
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        await s.on_segment(Segment("嗯。" if not dropped else "等一下，先别说。"))
+        await asyncio.sleep(0.05)
+        assert any("floor" in names for names, _ in judge.asked)
+        assert any(e["type"] == "stop" for e in events) is dropped
+        response.cancel()

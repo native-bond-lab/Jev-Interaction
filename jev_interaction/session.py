@@ -614,6 +614,9 @@ class Session:
         self.asr_at = time.monotonic()
         if seg.final:
             self.asr_final_at = self.asr_at
+        if self._already_answering(text):         # the recognizer saying again what the reply now being written answers
+            self.rec.write("asr", what="repeats the words being answered: not a new turn", text=text[:80], final=seg.final)
+            return
         if self.other_speaker_active or (self.utt is not None and
                                          (self.utt.who or {}).get("label") == "other"):
             self.other_speaker_last_segment = (time.monotonic(), seg)
@@ -1827,6 +1830,8 @@ class Session:
         self.response_task, self.response_state = response_task, response_state
         self.last_kind = kind
         event = speaking.EVENTS.get(kind, speaking.UNKNOWN)
+        if self.utt is not None and event.answers_user:      # the words this reply answers (_already_answering)
+            response_state["answering"] = re.sub(r"[\W_]+", "", (self.utt.text or "").lower())
         status_words = self.utt.heard if self.utt is not None and event.answers_user and kind != "hushed" else ""
         status_tasks = T.status_targets(status_words, self.tasks)
         status_line = T.status_answer(status_words, status_tasks, self.speak_language)
@@ -2043,12 +2048,28 @@ class Session:
         await self.send(type="stop", gen=self.gen)
         self.stopping = False                     # ready for the next burst
 
+    def _already_answering(self, text: str) -> bool:
+        """A recognizer sends the words of a sentence more than once: as it hears them, when it closes them, and now
+        and then once more after that. Arriving while the reply to those very words is being written and nothing of it
+        has played, such a piece is not the user speaking again: taken for that, it cancelled the reply a tenth of a
+        second after it began, twice in a row, and the user was never answered ("哎，人呢？")."""
+        state = self.response_state
+        if not self.generating or state is None or state.get("gen") != self.gen or state.get("played"):
+            return False
+        answered = state.get("answering") or ""
+        said = re.sub(r"[\W_]+", "", text.lower())
+        return bool(answered) and bool(said) and said in answered
+
     async def _defer_unplayed_response(self) -> bool:
         """A new user turn before the first playback cancels a queued/generated answer and returns to turn-taking."""
         task, state = self.response_task, self.response_state
         if (not self.generating or state is None or state.get("gen") != self.gen or state.get("played")
                 or task is None or task.done()):
             return False
+        if self.cfg.floor_facts:                  # as our product does: no rule drops a reply because they made a sound.
+            return False                          # What their words are goes to Jev (decisions/floor.py, asked while a
+                                                  # reply is being written as while it plays): a reaction and it is
+                                                  # said, a stop or something of their own and it gives way
         old_gen = self.gen
         task.cancel()
         await self._stop_line()
