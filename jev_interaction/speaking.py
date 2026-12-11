@@ -75,6 +75,9 @@ EVENTS: dict[str, Event] = {
                      answers_user=True, max_tokens=60),
     "lead": Event("they have been quiet for {quiet_s:.0f} s since your last line"),
     "check": Event("they have been quiet for {quiet_s:.0f} s; you check on them", max_tokens=60),
+    "settle": Event("they have been quiet for {quiet_s:.0f} s and have turned to something else. You stay beside them: "
+                    "in a few words let them know you are still here whenever they speak, then say nothing more",
+                    max_tokens=40),
     "hangup": Event("they have been quiet for {quiet_s:.0f} s and you are ending the call"),
     "hand_over": Event("they asked for {who}; tell them in a few words that you are putting {who} on, nothing more: you "
                        "are off the line after this", answers_user=True, max_tokens=60),

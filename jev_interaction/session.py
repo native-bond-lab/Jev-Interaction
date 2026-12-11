@@ -228,6 +228,12 @@ class Session:
         self.preroll = bytearray()               # asleep: the last of the audio, heard on waking
         self.wake_ms = 0                         # asleep: voice in a row so far
         self.woke = ""                           # what last woke it ("voice", "task", "client", "speak"); "" once words came
+        # Beside the user all day (Config.sleep_when_idle), "asleep" is how it stays present and quiet: it hears a
+        # voice at once and answers what is said to it. These follow one stretch of talk, from waking to stepping back.
+        self.from_beside = False                 # the open words came while it was beside them: are they for it at all?
+        self.stretch_turns = 0                   # the user's turns since it last stepped back
+        self.settled = False                     # it has said its few words on stepping back and waits to go quiet
+        self.typed_at = 0.0                      # when they last typed to the harness instead of speaking
         self.busy: set[str] = set()              # decisions with a question out to Jev right now
         self._tasks: set[asyncio.Task] = set()
         self.closed = False
@@ -491,6 +497,8 @@ class Session:
             await self.sleep("client")
         elif msg.get("type") == "wake":           # ... or wakes it
             await self.wake("client")
+        elif msg.get("type") == "typing":         # they are writing to it instead of speaking
+            self.typed()
         elif msg.get("type") == "heard":
             heard = (msg.get("text") or "").strip()
             turn = self.replies.get(msg.get("gen"))
@@ -870,7 +878,8 @@ class Session:
 
     # ------------------------------------------------------------------ not said to me (tested knobs, off by default)
     def _offer_elsewhere(self) -> bool:
-        return self.cfg.not_for_me and self.user_turns >= 1      # the call's first words are the caller's
+        # the call's first words are the caller's; beside them all day, words that break a quiet may be for someone else
+        return (self.cfg.not_for_me or (self.cfg.sleep_when_idle and self.from_beside)) and self.user_turns >= 1
 
     def _far(self) -> bool:
         """This voice is Config.far_db or more under the caller's answered words: someone farther from the phone."""
@@ -999,6 +1008,9 @@ class Session:
         if why in ("far", "voice"):
             self._hold_other_speaker()
         self.utt, self.judged = None, None
+        if self.from_beside and self.cfg.sleep_when_idle and not self.other_speaker_active:
+            self.woke, self.woke_at = "", 0.0     # it was beside them and the words were not for it: quiet again,
+            await self.sleep("elsewhere")         # nothing said
 
     # ------------------------------------------------------------------ judgements
     def now(self, quiet_s: float | None = None) -> Now:
@@ -1199,9 +1211,14 @@ class Session:
         self._asr_watch(now)
         if (self.woke == "voice" and self.utt is None and not any(t.news for t in self.tasks)
                 and now - self.woke_at >= self.ASR_WAKE_GRACE_S):
+            spoken = self.voice_since_final >= self.ASR_VOICE_MS
             self.woke, self.woke_at = "", 0.0
-            self.rec.write("asr", what="voice wake produced no words; asking the user to repeat")
-            await self.respond("no_words")
+            if spoken:                            # a sentence's worth of voice and no words: they did speak to it
+                self.rec.write("asr", what="voice wake produced no words; asking the user to repeat")
+                await self.respond("no_words")
+            else:                                 # a cough, a door, a word across the room: nothing was said to it
+                self.rec.write("asr", what="voice wake produced no words; quiet again")
+                await self.sleep("no words")
             return
         if self.speaking and now > getattr(self, "speaking_until", 0.0):
             # The client never reported the line finished. Its own length said it must be over by now, so it is: this is
@@ -1417,9 +1434,30 @@ class Session:
         if self.asleep:
             return True
         if self.cfg.sleep_after_s is not None and rest_s >= self.cfg.sleep_after_s and (self.open_tasks() or self.cfg.sleep_when_idle):
+            if self._settle_due(now):             # stepping back from a conversation: a few words first, once
+                self.settled = True
+                self._spawn(self.respond("settle", quiet_s=rest_s))
+                return True
+            if self.settled and quiet_s < self.cfg.settle_grace_s:
+                return False                      # just said: they may still go on with it
             await self.sleep("task" if self.open_tasks() else "quiet")
             return True
         return False
+
+    def typed(self) -> None:
+        """They typed to the harness: here, and at the keyboard (Config.typing_hold_s)."""
+        self.typed_at = time.monotonic()
+
+    def typing(self, now: float | None = None) -> bool:
+        return (now if now is not None else time.monotonic()) - self.typed_at < self.cfg.typing_hold_s
+
+    def _settle_due(self, now: float) -> bool:
+        """Beside them all day, leaving a conversation is marked with a few words, so the quiet that follows reads as
+        "still here" and not as gone. Only a conversation: one question and its answer ends without it. Not while
+        work is going on, they asked for quiet, or they are typing: then it simply goes quiet."""
+        from .decisions.quiet import lead_enabled
+        return (self.cfg.sleep_when_idle and not self.settled and self.stretch_turns >= 2 and not self.open_tasks()
+                and not self.quiet_mode() and not self.typing(now) and lead_enabled())
 
     async def _task_report_check(self, task: T.Task, gen: int) -> None:
         """Give each result its own decision, and keep deferred results available on request."""
@@ -1453,6 +1491,7 @@ class Session:
             return False
         self.asleep, self.wake_ms, self.woke = True, 0, ""
         self.woke_at = 0.0
+        self.from_beside, self.stretch_turns, self.settled = False, 0, False
         self.preroll.clear()
         await self.send(type="sleep", why=why)
         return True
@@ -1463,6 +1502,7 @@ class Session:
         self.asleep, self.woke = False, why
         self.woke_at = time.monotonic() if why == "voice" else 0.0
         if why == "voice":
+            self.from_beside = True
             # A stale stream watchdog must not rebuild the recognizer while wake audio is being replayed.
             self.asr_stream_at = self.asr_at = self.woke_at
             self.voice_since_result = self.voice_since_final = 0.0
@@ -1537,7 +1577,7 @@ class Session:
                         accent=(new.extra.get("display") or {}).get("accent"))
         await self.respond("take_over", who=old.short)
 
-    UNPROMPTED = ("lead", "check", "hangup")      # lines the agent says into a quiet on its own
+    UNPROMPTED = ("lead", "check", "hangup", "settle")   # lines the agent says into a quiet on its own
 
     async def respond(self, kind: str, quiet_s: float = 0.0, who: str = "", task_ids: set[int] | None = None):
         self.gen += 1
@@ -1574,6 +1614,8 @@ class Session:
             self.ledger.close_open(self.p.short, line)
             await self.send(type="user", text=text, partial=False)
             self.user_turns += 1
+            self.stretch_turns += 1
+            self.from_beside = self.settled = False   # answered: the words were for it, and the conversation is on
             self.user_pending = False             # this line is the answer to what they said
             self.spoke_into_quiet = 0
             self.utt = None

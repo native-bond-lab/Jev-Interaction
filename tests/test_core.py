@@ -653,7 +653,7 @@ async def test_user_voice_before_playback_is_not_hidden_by_the_playback_vad_thre
     assert not s.generating and not s.speaking
 
 
-async def test_a_voice_wake_without_recognized_words_asks_for_a_repeat_instead_of_silently_sleeping():
+async def test_a_sentence_of_voice_that_woke_it_with_no_recognized_words_is_asked_again():
     s, events, _ = make({})
     s.speak_language = "zh"
     s.asleep = True
@@ -671,6 +671,7 @@ async def test_a_voice_wake_without_recognized_words_asks_for_a_repeat_instead_o
         await asyncio.sleep(0.01)
     assert s.beat["asr_frames_sent"] >= 9
 
+    s.voice_since_final = s.ASR_VOICE_MS + 1         # they did speak: a sound alone goes quiet again (test_tasks.py)
     s.woke_at = time.monotonic() - s.ASR_WAKE_GRACE_S - 0.1
     await s.tick()
 

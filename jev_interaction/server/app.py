@@ -440,7 +440,9 @@ async def call(ws: WebSocket):
                         turn_question=os.getenv("JEV_TURN_QUESTION") or "engine",
                         judge_provider=os.getenv("JEV_PROVIDER") or "jev", sound_rule=os.getenv("JEV_SOUND_RULE") or "and")
     if HUB is not None:
-        cfg.sleep_when_idle = True            # it stays on the desk all day: quiet means asleep, never a hang-up
+        cfg.sleep_when_idle = True            # it stays beside them all day: quiet means present and silent, never a
+        if not (os.getenv("JEV_SLEEP_AFTER_S") or "").strip():   # hang-up, and it steps back soon after the talk stops
+            cfg.sleep_after_s = 20.0
     if LOCAL:
         cfg.echo_tail_s, cfg.echo_same = 3.0, 0.7    # the computer's own speakers and microphone: nothing cancels the echo
     synth = make_synthesizer(profile, pid)

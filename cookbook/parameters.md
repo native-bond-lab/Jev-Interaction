@@ -120,6 +120,8 @@ none of them has been tuned on recorded calls yet.
 | `sleep_when_idle` | False | for a companion that stays on all day, not a phone call: it sleeps after `sleep_after_s` with no task either, checks on the user at most once in a quiet, and goes to sleep where a call would be hung up |
 | `wake_voice_ms` | 400 | asleep, this much voice in a row wakes it. A sound with no words after it puts it back to sleep, with nothing asked |
 | `sleep_preroll_ms` | 1200 | asleep, the last of the audio is kept this far back and heard on waking, so the words that woke it are not lost |
+| `settle_grace_s` | 5.0 | beside the user all day (`sleep_when_idle`): after the few words it says on stepping back from a conversation, this long for them to go on with it before it is quiet |
+| `typing_hold_s` | 30.0 | they typed to the harness this recently: nothing is said into the quiet of its own accord |
 
 While a task is unfinished the call is not hung up.
 

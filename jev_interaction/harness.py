@@ -326,6 +326,9 @@ class Hub:
         link.busy = link.reports = True
         if ours or any(p and p in text for p in self.pushed) or link.jobs:
             return                                # the voice asked for it: it has its task already
+        voice = self.voice()
+        if voice is not None:
+            voice.typed()                         # they are at the keyboard: the voice keeps out of the way
         link.turn = token = object()              # the user typed it there: taken up if it is still going later
         asyncio.get_running_loop().create_task(self._adopt_later(link, token, text))
 

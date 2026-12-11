@@ -22,13 +22,14 @@ CONFIG_FIELDS = {"language", "frame_ms", "sample_rate", "paces", "start_pace", "
                  "listen_max_words", "voice_same", "voice_other", "voice_verdict_ms", "voice_enroll_ms", "not_for_me",
                  "far_db", "hold_after_ms", "hold_release_ms", "turn_question", "judge_provider", "finished_min", "sparring_min",
                  "sound_rule", "sound_min", "words_min", "sound_wait_ms", "sleep_after_s", "sleep_when_idle", "wake_voice_ms", "sleep_preroll_ms",
+                 "settle_grace_s", "typing_hold_s",
                  "task_report_after_s", "task_result_chars", "echo_same"}
 PACE_FIELDS = {"name", "description", "max_wait_ms", "yield_p", "leads", "cut_in", "lead_after_s"}
 PROTOCOLS = {"VAD": {"is_voice"}, "Recognizer": {"connect", "send", "segments", "close"}, "Responder": {"lines"},
              "Synthesizer": {"audio"}, "Embedder": {"ready", "warm", "embed"},
              "SoundModel": {"ready", "warm", "score"}}
 POLICIES = {"end_of_turn", "listen", "floor", "cut_in", "quiet", "who"}
-CLIENT_MESSAGES = {"start", "playback", "heard", "sleep", "wake"}
+CLIENT_MESSAGES = {"start", "playback", "heard", "sleep", "wake", "typing"}
 SERVER_EVENTS = {"line", "listen", "user", "stop", "finish_line", "decision", "persona", "pace", "error", "queue", "ready",
                  "busy", "hangup", "voiceprint", "task", "sleep", "wake"}
 

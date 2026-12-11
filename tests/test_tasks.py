@@ -689,17 +689,73 @@ async def test_it_does_not_sleep_without_a_task_or_when_told_never_to():
     assert not s.asleep
 
 
-async def test_a_companion_on_a_desk_checks_once_then_sleeps_where_a_call_would_be_hung_up():
-    gone = {"turn": {"theirs": 0.9, "ours": 0.1}, "busy": {"busy": 0.1, "not_busy": 0.9}, "bye": {"goodbye": 0.05, "going": 0.95},
-            "gone": {"unanswered": 0.9, "answered": 0.1}}
+async def test_beside_them_all_day_it_never_asks_if_they_are_there_and_steps_back_where_a_call_would_end():
+    gone = {"turn": {"theirs": 0.9, "ours": 0.1}, "busy": {"busy": 0.1, "not_busy": 0.9}, "bye": {"goodbye": 0.9, "going": 0.1},
+            "gone": {"unanswered": 0.1, "answered": 0.9}}
     s, events, judge = scripted_session({**gone, **{k + "__r": v for k, v in gone.items()}}, sleep_when_idle=True)
     s.ledger.agent("Shall I run the tests?")
-    assert "check" in QUIET.allowed(s, {"quiet_s": 12.0})                # it may ask after them ...
+    assert "check" not in QUIET.allowed(s, {"quiet_s": 12.0})            # it is the one that stays: no "are you there?"
     s.spoke_into_quiet = 1
-    assert "check" not in QUIET.allowed(s, {"quiet_s": 12.0})            # ... once in a quiet, not again
-    await s.ask_quiet(30.0)                                              # nobody is answering: a call would end here
+    await s.ask_quiet(30.0)                                              # goodbyes: a call would end here
     assert s.asleep and events[-1] == {"type": "sleep", "why": "quiet"} and not s.hanging_up
     assert not [e for e in events if e["type"] == "line"]                # no goodbye is said
+
+
+async def test_beside_them_all_day_being_told_they_are_busy_steps_it_back_at_once_with_no_words():
+    busy = {"turn": {"theirs": 0.2, "ours": 0.8}, "busy": {"busy": 0.9, "not_busy": 0.1}, "bye": {"goodbye": 0.1, "going": 0.9},
+            "gone": {"unanswered": 0.1, "answered": 0.9}}
+    s, events, judge = scripted_session({**busy, **{k + "__r": v for k, v in busy.items()}}, sleep_when_idle=True)
+    s.ledger.agent("Sure, go ahead.")
+    await s.ask_quiet(2.0)
+    assert s.asleep and not [e for e in events if e["type"] == "line"]
+
+
+async def test_leaving_a_conversation_it_says_a_few_words_once_then_goes_quiet():
+    s, events, judge = scripted_session(sleep_when_idle=True, sleep_after_s=20.0)
+    s.llm.out = ("I'm here when you want me.",)
+    s.stretch_turns, s.quiet_marks = 2, []
+    await idle(s, ago=21.0)
+    await s.tick()
+    await settle()
+    assert lines(events) == ["I'm here when you want me."] and s.settled and not s.asleep
+    await s.on_client({"type": "playback", "state": "playing", "gen": s.gen})
+    await s.on_client({"type": "playback", "state": "idle", "gen": s.gen})
+    s.quiet_marks = [0.0]
+    await s.tick()                                                       # just said: they may still go on with it,
+    assert not s.asleep and not judge.asked                              # and nothing more is said into this quiet
+    s.idle_since = time.monotonic() - s.cfg.settle_grace_s - 0.1
+    await s.tick()
+    assert s.asleep and lines(events) == ["I'm here when you want me."]
+    assert not s.settled and s.stretch_turns == 0
+
+
+async def test_one_question_and_its_answer_or_a_user_at_the_keyboard_ends_without_those_words():
+    s, events, judge = scripted_session(sleep_when_idle=True, sleep_after_s=20.0)
+    s.stretch_turns, s.quiet_marks = 1, []
+    await idle(s, ago=21.0)
+    await s.tick()
+    assert s.asleep and not lines(events)
+
+    s, events, judge = scripted_session(sleep_when_idle=True, sleep_after_s=20.0)
+    s.stretch_turns, s.quiet_marks = 3, []
+    await s.on_client({"type": "typing"})
+    assert QUIET.allowed(s, {"quiet_s": 12.0}) == ["wait"]               # at the keyboard: nothing of its own accord
+    await idle(s, ago=21.0)
+    await s.tick()
+    assert s.asleep and not lines(events)
+
+
+async def test_words_that_break_the_quiet_beside_them_may_be_for_someone_else_and_then_nothing_is_said():
+    s, events, judge = scripted_session(sleep_when_idle=True)
+    s.user_turns = 3
+    assert not s._offer_elsewhere()                                      # in a conversation the words are for it
+    s.asleep = True
+    await s.wake("voice")
+    assert s._offer_elsewhere()
+    s._open_utterance()
+    s.utt.segments.append((time.monotonic(), "Dinner is ready, come down."))
+    await s._not_for_me("jev")
+    assert s.asleep and events[-1] == {"type": "sleep", "why": "elsewhere"} and not lines(events)
 
 
 async def test_the_sleep_clock_counts_from_the_last_exchange_not_from_a_line_said_into_the_quiet():
@@ -738,7 +794,7 @@ async def test_the_users_voice_wakes_it_and_the_words_that_woke_it_are_heard():
     assert s.woke == "" and s.utt.text == "How is it going?"
 
 
-async def test_a_noise_wake_gets_a_repeat_prompt_when_asr_returns_no_words():
+async def test_a_sound_that_wakes_it_with_no_words_goes_quiet_again_and_a_sentence_with_none_is_asked_again():
     s, events, judge, ex, heard = await asleep_with_a_task()
     s.speak_language = "zh"
     s.vad.voice = True
@@ -749,18 +805,15 @@ async def test_a_noise_wake_gets_a_repeat_prompt_when_asr_returns_no_words():
     for _ in range(8):                                                   # 1.6 s of quiet: ASR may still be closing the words
         await s.on_audio(FRAME)
     assert not s.asleep and s.utt is None and s.woke == "voice" and not judge.asked
+    s.woke_at = time.monotonic() - s.ASR_WAKE_GRACE_S - 0.1
+    await s.tick()                                                       # a cough, a door: nothing was said to it
+    assert s.asleep and events[-1] == {"type": "sleep", "why": "no words"} and not lines(events) and not judge.asked
 
-    async def all_frames_sent():
-        while len(heard) < 10:
-            await asyncio.sleep(0.001)
-
-    await asyncio.wait_for(all_frames_sent(), timeout=1.0)
-    assert heard == [6400] * 10
-
+    await s.wake("voice")
+    s.voice_since_final = s.ASR_VOICE_MS + 1                             # a sentence's worth of voice, and no words
     s.woke_at = time.monotonic() - s.ASR_WAKE_GRACE_S - 0.1
     await s.tick()
-    assert not s.asleep and not judge.asked
-    assert lines(events)[-1] == "刚才没听清，你再说一遍？"
+    assert not s.asleep and lines(events) == ["刚才没听清，你再说一遍？"]
 
 
 async def test_a_task_coming_back_wakes_it_but_jev_can_hold_the_result():
