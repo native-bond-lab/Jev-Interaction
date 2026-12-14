@@ -1,6 +1,6 @@
 {
   "name": "interaction",
-  "version": "0.2.0",
+  "version": "0.5.0",
   "description": "Talk to Claude Code out loud. /interaction:start brings up a voice companion that hears you, hands what you ask for to this session, and tells you when it is done. Full-duplex: it knows when you have finished, lets you cut in, and sleeps when nothing is happening.",
   "author": {
     "name": "Native Bond Lab"
@@ -14,9 +14,9 @@
   ],
   "mcpServers": {
     "jev": {
-      "command": "sh",
+      "command": "node",
       "args": [
-        "${CLAUDE_PLUGIN_ROOT}/bin/connect.sh",
+        "${CLAUDE_PLUGIN_ROOT}/bin/connect.mjs",
         "--cwd",
         "${CLAUDE_PROJECT_DIR}"
       ],

@@ -17,6 +17,8 @@ what you ask for to the session, tells you how it is going and when it is done, 
 
 The plugin is not on npm yet, so it is added from a checkout of this repository
 (`connectors/deepseek-harness`). `dsh plugin add` puts it in the profile; nothing else is edited.
+After updating the repository, update the plugin in the same profile and restart DSH so its cached plugin copy receives
+assistant progress updates from the current connector.
 
 ## The first time
 

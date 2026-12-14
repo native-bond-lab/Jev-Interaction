@@ -53,6 +53,34 @@ function doing(tool, raw) {
   return `using ${tool}`
 }
 
+export function mapSessionEvent(event, state) {
+  const data = event?.data || {}
+  if (event?.type === 'turn/start') {
+    state.last = ''
+    return [{ type: 'turn_start', text: '', ours: true }]
+  }
+  if (event?.type === 'tool/call') {
+    state.last = ''
+    return [{ type: 'progress', text: doing(data.name, data.arguments) }]
+  }
+  if (event?.type === 'tool/result') {
+    return [{ type: 'tool_done', ...(data.error ? { failed: true } : {}) }]
+  }
+  if (event?.type === 'assistant/message') {
+    const said = textOf(data.message)
+    if (!said || data.interrupted) return []
+    state.last = said
+    return [{ type: 'update', text: said.slice(0, 2000) }]
+  }
+  if (event?.type === 'turn/end') {
+    const why = data.reason
+    const error = why?.kind === 'error' ? why.error?.message || 'the turn failed'
+      : why?.kind && why.kind !== 'completed' ? `the turn ended early (${why.kind})` : ''
+    return [{ type: 'turn_end', text: state.last, ...(error ? { error } : {}) }]
+  }
+  return []
+}
+
 export function stopServer(child) {
   if (!child) return
   if (process.platform === 'win32') {
@@ -146,13 +174,14 @@ export function apply(ctx) {
       }
       ws.onerror = () => resolve('the call server could not be reached')
       ws.onclose = () => {
-        if (s.ws !== ws) return
-        s.ws = null
-        // The call server can outlive this socket (a reload, a laptop waking up). While it is still up, rejoin:
-        // without it the engine has no model to talk with and the call is silent with no error anywhere.
+        if (s.ws === ws) s.ws = null
+        else if (s.ws || !s.on) return       // another socket has the hub, or the call never started: nothing to rejoin
+        // The call server can outlive this socket (a reload, a laptop waking up). While it is still up, rejoin, and
+        // keep trying: a rejoin that fails closes too and comes back here. Without the hub the engine has no model
+        // to talk with and the call is silent with no error anywhere.
         if (!s.server) return
         clearTimeout(s.hubRetry)
-        s.hubRetry = setTimeout(() => { if (s.server) join().catch(() => {}) }, 2000)
+        s.hubRetry = setTimeout(() => { if (s.server && !s.ws) join().catch(() => {}) }, 2000)
       }
       ws.onmessage = (m) => { try { fromHub(JSON.parse(m.data)) } catch { /* not ours to break on */ } }
     })
@@ -173,8 +202,8 @@ export function apply(ctx) {
   async function talk(e) {
     const stop = new AbortController()
     s.talks.set(e.id, stop)
-    let said = false
-    const stall = setTimeout(() => { if (!said) stop.abort() }, STALL_MS)
+    let said = false, stalled = false
+    const stall = setTimeout(() => { if (!said) { stalled = true; stop.abort() } }, STALL_MS)
     try {
       let [provider, model] = String(e.model || '').includes('/') ? [e.model.split('/')[0], e.model.split('/').slice(1).join('/')] : ['', e.model]
       if (!provider) provider = s.agent?.model?.current()?.provider       // the session's own provider, a model of the user's choice
@@ -211,7 +240,8 @@ export function apply(ctx) {
       if (buf.trim()) tell({ type: 'talk_line', id: e.id, text: buf.trim() })
       tell({ type: 'talk_end', id: e.id })
     } catch (err) {
-      tell({ type: 'talk_end', id: e.id, ...(stop.signal.aborted ? {} : { error: String(err?.message || err).slice(0, 200) }) })
+      tell({ type: 'talk_end', id: e.id, ...(stalled ? { error: 'the fast model did not answer in time' }          // said, so the engine can fall back
+        : stop.signal.aborted ? {} : { error: String(err?.message || err).slice(0, 200) }) })
     } finally {
       clearTimeout(stall)
       s.talks.delete(e.id)
@@ -221,13 +251,7 @@ export function apply(ctx) {
   // ---------------------------------------------------------------- what the session is doing, told to the hub
   ctx.on('session/event', (session, event) => {
     if (!s.on || !s.agent || session.id !== s.agent.session.id) return
-    if (event.type === 'turn/start') { s.last = ''; tell({ type: 'turn_start', text: '', ours: true }) }
-    else if (event.type === 'tool/call') { tell({ type: 'tool_done' }); tell({ type: 'progress', text: doing(event.data.name, event.data.arguments) }) }
-    else if (event.type === 'assistant/message') { const said = textOf(event.data.message); if (said) s.last = said }
-    else if (event.type === 'turn/end') {
-      const why = event.data.reason
-      tell({ type: 'turn_end', text: s.last, ...(why?.kind === 'error' ? { error: why.error?.message || 'the turn failed' } : {}) })
-    }
+    for (const mapped of mapSessionEvent(event, s)) tell(mapped)
   })
   // a permission prompt is told to the user by voice; it is answered where it always is, in the harness
   ctx.on('approval/request', (req, next) => {
@@ -253,6 +277,7 @@ export function apply(ctx) {
   }
   function stop() {
     s.on = false
+    clearTimeout(s.hubRetry)
     for (const t of s.talks.values()) t.abort()
     try { s.ws?.close() } catch { /* closed already */ }
     s.ws = null
