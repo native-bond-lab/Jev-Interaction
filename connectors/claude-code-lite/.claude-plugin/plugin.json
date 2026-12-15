@@ -13,5 +13,8 @@
     "voice",
     "interaction",
     "full-duplex"
-  ]
+  ],
+  "privacyPolicyUrl": "https://github.com/native-bond-lab/Jev-Interaction/blob/main/PRIVACY.md",
+  "supportUrl": "https://github.com/native-bond-lab/Jev-Interaction/issues",
+  "documentationUrl": "https://github.com/native-bond-lab/Jev-Interaction/blob/main/docs/harness.md"
 }

@@ -34,4 +34,4 @@ Then the plugin:
 Claude asks before running `jev-interaction agent ...`; allow `Bash(jev-interaction agent:*)` once to stop the asking.
 
 Nothing is collected by the plugin. Speech and text go only to the providers you chose, with your own keys; the
-voiceprint stays on your machine. Details: [docs/harness.md](../../docs/harness.md).
+voiceprint stays on your machine. Privacy: [PRIVACY.md](https://github.com/native-bond-lab/Jev-Interaction/blob/main/PRIVACY.md). Details: [docs/harness.md](../../docs/harness.md).
