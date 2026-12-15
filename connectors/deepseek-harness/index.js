@@ -53,11 +53,55 @@ function doing(tool, raw) {
   return `using ${tool}`
 }
 
+// A permission prompt is told to the user by voice. It is answered where it always is, on the harness's own screen;
+// the call server also passes back a spoken allow / deny (`answer`), and whichever comes first is the answer. With
+// JEV_VOICE_APPROVALS=0 no `answer` ever arrives and the screen alone decides.
+export function approval(s, tell, req, next) {
+  const id = String(req.callId || 'permission')
+  tell({ type: 'ask', id, text: `${HARNESS} asks to use ${req.toolName}${req.reason ? ': ' + req.reason : ''}` })
+  const spoken = new Promise((resolve) => s.asks.set(id, resolve))
+    .then((behavior) => (behavior === 'allow' ? 'allowed-once' : 'rejected'))
+  return Promise.race([Promise.resolve(next()), spoken]).finally(() => s.asks.delete(id))
+}
+
+// Keys are kept in the harness's own credential store (ctx.credentials, `$DSH_HOME/.credentials.yaml`) when it has
+// one, by the name of the setting, and handed to the call server in its environment when it starts. A harness without
+// the store keeps them as before, in ~/.jev-interaction/.env.
+const SECRET = /KEY|TOKEN|SECRET|PASSWORD/
+const KEYS = ['JUDGE_API_KEY', 'LLM_API_KEY', 'ASR_API_KEY', 'TTS_API_KEY', 'DOUBAO_ACCESS_TOKEN',
+  'JEV_API_KEY', 'ELEVENLABS_API_KEY', 'DASHSCOPE_API_KEY', 'DOUBAO_API_KEY']      // the last four: names they had before
+
+export function splitSecrets(pairs) {
+  return [pairs.filter(([k]) => SECRET.test(k)), pairs.filter(([k]) => !SECRET.test(k))]
+}
+
+export async function secretEnv(credentials, names = KEYS) {
+  const env = {}
+  for (const name of credentials ? names : []) {
+    const value = (await Promise.resolve(credentials.resolve(name)).catch(() => undefined))?.value
+    if (value) env[name] = value
+  }
+  return env
+}
+
 export function mapSessionEvent(event, state) {
   const data = event?.data || {}
+  // Whose turn it is: one the voice pushed, or one the user typed in the harness themself. The harness says a turn
+  // began without its text; the text comes as a user message, ours when it carries an id we sent. The two may come
+  // in either order, so a typed message is kept for the turn about to start, or told at once to one already open.
+  if (event?.type === 'user/message') {
+    if (data.source?.kind !== 'user' || state.sent?.has(data.id)) return []
+    const typed = { type: 'turn_start', text: textOf(data).slice(0, 2000), ours: false }
+    if (state.open) return [typed]
+    state.typed = typed
+    return []
+  }
   if (event?.type === 'turn/start') {
     state.last = ''
-    return [{ type: 'turn_start', text: '', ours: true }]
+    state.open = true
+    const typed = state.typed
+    state.typed = null
+    return [typed || { type: 'turn_start', text: '', ours: true }]
   }
   if (event?.type === 'tool/call') {
     state.last = ''
@@ -76,6 +120,7 @@ export function mapSessionEvent(event, state) {
     const why = data.reason
     const error = why?.kind === 'error' ? why.error?.message || 'the turn failed'
       : why?.kind && why.kind !== 'completed' ? `the turn ended early (${why.kind})` : ''
+    state.open = false
     return [{ type: 'turn_end', text: state.last, ...(error ? { error } : {}) }]
   }
   return []
@@ -120,12 +165,15 @@ export async function selectHarness(origin, text) {
 }
 
 export function apply(ctx) {
-  const s = { server: null, origin: '', ws: null, agent: null, last: '', asks: new Map(), talks: new Map(), on: false }
+  const s = { server: null, origin: '', ws: null, agent: null, last: '', asks: new Map(), talks: new Map(), on: false, sent: new Set(), open: false, typed: null }
+
+  const vault = () => { try { return ctx.get?.('credentials') } catch { return undefined } }
 
   // ---------------------------------------------------------------- the call server, started by the harness
   async function serve() {
     if (s.origin && await get(s.origin, '/api/health')) return ''
     const port = await freePort()
+    const kept = await secretEnv(vault())
     fs.mkdirSync(HOME, { recursive: true })
     let said = '', gone = false
     for (const bin of PLACES) {
@@ -136,7 +184,7 @@ export function apply(ctx) {
         stdio: ['ignore', 'pipe', 'pipe'], detached: true,
         windowsHide: true,                  // Windows gives a console program its own window otherwise: no window, it talks
         // the call is on this computer's own microphone and speakers, and the talking is done on the harness's model
-        env: { ...process.env, JEV_HARNESS: '1', JEV_LOCAL_AUDIO: process.env.JEV_LOCAL_AUDIO || '1', JEV_LLM_DEFAULT: 'harness', JEV_HOME: HOME },
+        env: { ...process.env, ...kept, JEV_HARNESS: '1', JEV_LOCAL_AUDIO: process.env.JEV_LOCAL_AUDIO || '1', JEV_LLM_DEFAULT: 'harness', JEV_HOME: HOME },
       })
       const started = await new Promise((resolve) => { child.once('error', () => resolve(false)); child.once('spawn', () => resolve(true)) })
       if (!started) continue
@@ -188,12 +236,20 @@ export function apply(ctx) {
   }
   function fromHub(e) {
     const agent = s.agent
-    if (e.type === 'prompt' && agent) agent.followup(user(e.text))
-    else if (e.type === 'steer' && agent) agent.steer(user(e.text))          // reaches the turn at its next step
+    if (e.type === 'prompt' && agent) agent.followup(sent(e.text))
+    else if (e.type === 'steer' && agent) agent.steer(sent(e.text))          // reaches the turn at its next step
     else if (e.type === 'cancel' && agent) agent.cancel({ kind: 'user' })
     else if (e.type === 'answer') { const done = s.asks.get(e.id); if (done) done(e.behavior) }
     else if (e.type === 'talk') talk(e)
     else if (e.type === 'talk_stop') s.talks.get(e.id)?.abort()
+  }
+
+  // a message the voice sends into the session: remembered by its id, so the turn it starts is known as ours
+  function sent(text) {
+    const m = user(text)
+    s.sent.add(m.id)
+    if (s.sent.size > 200) s.sent.delete(s.sent.values().next().value)
+    return m
   }
 
   // ---------------------------------------------------------------- the talking, on the harness's own model
@@ -253,13 +309,7 @@ export function apply(ctx) {
     if (!s.on || !s.agent || session.id !== s.agent.session.id) return
     for (const mapped of mapSessionEvent(event, s)) tell(mapped)
   })
-  // a permission prompt is told to the user by voice; it is answered where it always is, in the harness
-  ctx.on('approval/request', (req, next) => {
-    if (s.on && s.agent && req.agent?.id === s.agent.id) {
-      tell({ type: 'ask', id: String(req.callId || 'permission'), text: `${HARNESS} asks to use ${req.toolName}${req.reason ? ': ' + req.reason : ''}` })
-    }
-    return next()
-  })
+  ctx.on('approval/request', (req, next) => (s.on && s.agent && req.agent?.id === s.agent.id ? approval(s, tell, req, next) : next()))
 
   // ---------------------------------------------------------------- /interaction
   async function start(agent) {
@@ -287,10 +337,18 @@ export function apply(ctx) {
     const pairs = [...text.matchAll(/([A-Z][A-Z0-9_]*)=(\S+)/g)].map((m) => [m[1], m[2]])
     if (!pairs.length) return { kind: 'error', text: 'Give NAME=value, for example /interaction set JEV_FAST_MODEL=deepseek-official/deepseek-flash' }
     s.agent = agent
+    const store = vault()
+    const [secrets, plain] = store ? splitSecrets(pairs) : [[], pairs]
+    try {
+      for (const [name, value] of secrets) await store.set(name, value)
+    } catch (err) {
+      return { kind: 'error', text: `Not kept: the harness's credential store refused it (${String(err?.message || err).slice(0, 120)}).` }
+    }
+    if (secrets.length) { halt(); s.origin = '' }  // started again below, on a new port, with the keys in its environment
     const why = await serve()
     if (why) return { kind: 'error', text: `Not kept: ${why}.` }
-    const r = await fetch(s.origin + '/api/settings', { method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ values: Object.fromEntries(pairs) }) }).catch(() => null)
+    const r = !plain.length ? { ok: true } : await fetch(s.origin + '/api/settings', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ values: Object.fromEntries(plain) }) }).catch(() => null)
     if (!r?.ok) return { kind: 'error', text: `Not kept: ${r ? (await r.json().catch(() => ({}))).detail || r.status : 'the call server did not answer'}` }
     const setup = await get(s.origin, '/harness/setup')
     const left = setup && !setup.ready ? ` Still to give: ${[...setup.choose, ...setup.keys].join(', ')}.` : ' Everything is set: run /interaction.'

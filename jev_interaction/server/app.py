@@ -61,8 +61,9 @@ WAITING: list[object] = []              # callers in line, first come first
 SPENT = {"day": "", "seconds": 0.0}     # call time already used today (finished calls)
 # JEV_HARNESS=1: the voice of the coding agents open on this machine (harness.py, docs/harness.md). Their connectors
 # join at /harness/ws; a call then has an "agent" kind of background task, sleeps when the line is quiet and is never
-# hung up. JEV_VOICE_APPROVALS=1 passes the user's spoken allow / deny back to the harness; off, they answer on screen
-HUB = H.Hub(voice_approvals=os.getenv("JEV_VOICE_APPROVALS", "0") == "1",
+# hung up. The user's spoken allow / deny to a permission prompt is passed back to the harness (it can still be answered
+# on screen: whichever comes first); JEV_VOICE_APPROVALS=0 leaves it to the screen alone
+HUB = H.Hub(voice_approvals=os.getenv("JEV_VOICE_APPROVALS", "1") != "0",
             binding_path=paths.home() / "harness-selection.json") if os.getenv("JEV_HARNESS", "0") == "1" else None
 if HUB is not None and os.getenv("JEV_SERVE_PORT"):
     H.announce(int(os.environ["JEV_SERVE_PORT"]))     # so the connectors find this server, whatever port it is on
