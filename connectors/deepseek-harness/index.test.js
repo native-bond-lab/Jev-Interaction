@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { approval, mapSessionEvent } from './index.js'
+import { approval, mapSessionEvent, secretEnv, splitSecrets } from './index.js'
 
 test('an assistant progress message reaches the hub as a user-facing update', () => {
   const state = { last: '' }
@@ -76,4 +76,15 @@ test('a turn the user typed in the harness is told apart from one the voice push
 
   const reminder = { type: 'user/message', data: { id: 'x', source: { kind: 'todo-reminder' }, content: [] } }
   assert.deepEqual(mapSessionEvent(reminder, state), [])                         // not something the user typed
+})
+
+test("keys go to the harness's credential store and reach the call server in its environment", async () => {
+  const [secrets, plain] = splitSecrets([['TTS_API_KEY', 'k1'], ['ASR_PROVIDER', 'sherpa'], ['DOUBAO_ACCESS_TOKEN', 't']])
+  assert.deepEqual(secrets, [['TTS_API_KEY', 'k1'], ['DOUBAO_ACCESS_TOKEN', 't']])
+  assert.deepEqual(plain, [['ASR_PROVIDER', 'sherpa']])
+
+  const kept = new Map(secrets)
+  const store = { resolve: async (name) => (name === 'ASR_API_KEY' ? Promise.reject(new Error('locked')) : kept.has(name) ? { value: kept.get(name) } : undefined) }
+  assert.deepEqual(await secretEnv(store), { TTS_API_KEY: 'k1', DOUBAO_ACCESS_TOKEN: 't' })   // one that fails is left out
+  assert.deepEqual(await secretEnv(undefined), {})                                            // no store: nothing added
 })

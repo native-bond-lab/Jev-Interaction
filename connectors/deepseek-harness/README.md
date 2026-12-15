@@ -24,7 +24,8 @@ assistant progress updates from the current connector.
 
 `/interaction` says what is still to choose. Each is given with `/interaction set NAME=value` (several at once is
 fine); a command is never sent to the model and this one is not written to the session log, so a key can be given
-there, or put in `~/.jev-interaction/.env` by hand.
+there: it is kept in the harness's own credential store when it has one, otherwise in `~/.jev-interaction/.env`,
+where it can also be put by hand.
 
     /interaction set JEV_FAST_MODEL=deepseek-official/deepseek-flash
     /interaction set ASR_PROVIDER=... TTS_PROVIDER=...

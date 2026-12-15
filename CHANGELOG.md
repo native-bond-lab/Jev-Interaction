@@ -12,6 +12,9 @@
 - **DeepSeek Harness: a turn you typed is known as yours.** The plugin reported every turn as one the voice had
   pushed; a turn typed in the harness is now told apart, so the voice keeps out of the way while you type and takes
   a long one up to tell you when it is done, as with Claude Code.
+- **DeepSeek Harness: keys in the harness's own credential store.** A key given with `/interaction set` is kept in
+  `ctx.credentials` (the harness's `.credentials.yaml`) when the harness has that store, and handed to the call server
+  when it starts, instead of being written to `~/.jev-interaction/.env`. Without the store, as before.
 
 ## 0.5.1 — 2026-12-15 (alpha)
 
