@@ -4,9 +4,16 @@ Talk to Claude Code out loud. `/jev-voice:start` brings up a full-duplex voice c
 ask for to this session, and tells you when it is done. It knows when you have finished a sentence, you can cut in at
 any time, and it stays quiet while you think.
 
-This is the skills-only edition of the [interaction plugin](../claude-code): no MCP server and no hooks, only two
-skills that have Claude run a command you installed yourself. It is the one Claude's plugin directory accepts from any
-publisher. The full plugin also tells the voice what Claude is doing step by step and reads permission prompts out.
+This is the skills-only edition: no MCP server and no hooks, only two skills that have Claude run a command you
+installed yourself.
+
+## Want the full experience?
+
+The full plugin, `interaction`, also tells you out loud what Claude is doing step by step, reads permission prompts
+out so you can answer by voice, and knows when you typed instead of spoke. Same engine, same keys:
+
+    /plugin marketplace add native-bond-lab/Jev-Interaction
+    /plugin install interaction@jev-interaction
 
 ## Install
 
