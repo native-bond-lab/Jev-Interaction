@@ -53,6 +53,17 @@ function doing(tool, raw) {
   return `using ${tool}`
 }
 
+// A permission prompt is told to the user by voice. It is answered where it always is, on the harness's own screen;
+// the call server also passes back a spoken allow / deny (`answer`), and whichever comes first is the answer. With
+// JEV_VOICE_APPROVALS=0 no `answer` ever arrives and the screen alone decides.
+export function approval(s, tell, req, next) {
+  const id = String(req.callId || 'permission')
+  tell({ type: 'ask', id, text: `${HARNESS} asks to use ${req.toolName}${req.reason ? ': ' + req.reason : ''}` })
+  const spoken = new Promise((resolve) => s.asks.set(id, resolve))
+    .then((behavior) => (behavior === 'allow' ? 'allowed-once' : 'rejected'))
+  return Promise.race([Promise.resolve(next()), spoken]).finally(() => s.asks.delete(id))
+}
+
 export function mapSessionEvent(event, state) {
   const data = event?.data || {}
   if (event?.type === 'turn/start') {
@@ -253,13 +264,7 @@ export function apply(ctx) {
     if (!s.on || !s.agent || session.id !== s.agent.session.id) return
     for (const mapped of mapSessionEvent(event, s)) tell(mapped)
   })
-  // a permission prompt is told to the user by voice; it is answered where it always is, in the harness
-  ctx.on('approval/request', (req, next) => {
-    if (s.on && s.agent && req.agent?.id === s.agent.id) {
-      tell({ type: 'ask', id: String(req.callId || 'permission'), text: `${HARNESS} asks to use ${req.toolName}${req.reason ? ': ' + req.reason : ''}` })
-    }
-    return next()
-  })
+  ctx.on('approval/request', (req, next) => (s.on && s.agent && req.agent?.id === s.agent.id ? approval(s, tell, req, next) : next()))
 
   // ---------------------------------------------------------------- /interaction
   async function start(agent) {

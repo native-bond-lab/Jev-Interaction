@@ -36,7 +36,7 @@ LLM_PROVIDER=harness). That choice is independent of the selected task session: 
 separately (`JEV_FAST_MODEL`).
 
 A "may I" from the harness is put to the user through the voice (`Tell.ask`). The answer goes back to the harness only
-with `voice_approvals` on; off (the default), the user is told and answers it on their own screen.
+with `voice_approvals` on (the call server's default); off, the user is told and answers it on their own screen.
 """
 from __future__ import annotations
 

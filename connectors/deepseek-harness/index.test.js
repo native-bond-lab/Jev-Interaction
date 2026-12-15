@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { mapSessionEvent } from './index.js'
+import { approval, mapSessionEvent } from './index.js'
 
 test('an assistant progress message reaches the hub as a user-facing update', () => {
   const state = { last: '' }
@@ -34,4 +34,24 @@ test('the final assistant update is preserved on the task completion event', () 
   assert.deepEqual(mapSessionEvent({ type: 'turn/end', data: { reason: { kind: 'completed' } } }, state), [
     { type: 'turn_end', text: 'The exported log is ready.' },
   ])
+})
+
+test('a permission prompt is told by voice and answered by whichever comes first, the screen or a spoken answer', async () => {
+  const told = []
+  const s = { asks: new Map() }
+  const req = { callId: 'c1', toolName: 'shell', reason: 'run the tests' }
+
+  const onScreen = await approval(s, (e) => told.push(e), req, async () => 'allowed-once')
+  assert.equal(onScreen, 'allowed-once')
+  assert.deepEqual(told[0], { type: 'ask', id: 'c1', text: 'DeepSeek Harness asks to use shell: run the tests' })
+  assert.equal(s.asks.size, 0)
+
+  const never = () => new Promise(() => {})                 // the screen's prompt is left open
+  const spokenDeny = approval(s, () => {}, req, never)
+  s.asks.get('c1')('deny')
+  assert.equal(await spokenDeny, 'rejected')
+  const spokenAllow = approval(s, () => {}, req, never)
+  s.asks.get('c1')('allow')
+  assert.equal(await spokenAllow, 'allowed-once')
+  assert.equal(s.asks.size, 0)
 })

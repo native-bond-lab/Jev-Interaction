@@ -6,6 +6,9 @@
   plugins are a voice interaction layer and nothing else. The persona is written in English and speaks the language
   the user speaks. `JEV_LOCAL_PROFILE` still picks another.
 - The plugins carry the project's logo as their icon.
+- **A permission prompt can be answered out loud, by default.** Your spoken allow / deny is passed back to the
+  harness, in DeepSeek Harness too now (its plugin dropped the answer before). The screen still works: whichever
+  comes first. `JEV_VOICE_APPROVALS=0` leaves it to the screen alone.
 
 ## 0.5.1 — 2026-12-15 (alpha)
 
