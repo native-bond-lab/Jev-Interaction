@@ -18,15 +18,13 @@
     "jev": {
       "command": "node",
       "args": [
-        "${CLAUDE_PLUGIN_ROOT}/bin/connect.mjs",
-        "--cwd",
-        "${CLAUDE_PROJECT_DIR}"
+        "${CLAUDE_PLUGIN_ROOT}/scripts/connect.mjs"
       ],
       "timeout": 3600000,
       "env": {
-        "JUDGE_API_KEY": "${user_config.judge_api_key}",
-        "ASR_API_KEY": "${user_config.asr_api_key}",
-        "TTS_API_KEY": "${user_config.tts_api_key}"
+        "CLAUDE_PLUGIN_OPTION_JUDGE_API_KEY": "${user_config.judge_api_key}",
+        "CLAUDE_PLUGIN_OPTION_ASR_API_KEY": "${user_config.asr_api_key}",
+        "CLAUDE_PLUGIN_OPTION_TTS_API_KEY": "${user_config.tts_api_key}"
       }
     }
   },

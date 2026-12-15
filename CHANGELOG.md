@@ -6,6 +6,9 @@
   plugins are a voice interaction layer and nothing else. The persona is written in English and speaks the language
   the user speaks. `JEV_LOCAL_PROFILE` still picks another.
 - The plugins carry the project's logo as their icon.
+- Claude Code plugin, for the plugin directory's checks: its scripts are in `scripts/` (was `bin/`), the server's
+  command names no variable but the plugin's own folder (the session's folder is the one it starts in), and the three
+  keys arrive under `CLAUDE_PLUGIN_OPTION_...` names.
 
 ## 0.5.1 — 2026-12-15 (alpha)
 

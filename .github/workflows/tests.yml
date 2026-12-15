@@ -15,7 +15,7 @@ jobs:
           node-version: 22
       - run: npm test
         working-directory: connectors/deepseek-harness
-      - run: node --test bin/connect.test.mjs
+      - run: node --test scripts/connect.test.mjs
         working-directory: connectors/claude-code
 
   test:

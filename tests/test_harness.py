@@ -1052,7 +1052,7 @@ def test_deepseek_harness_plugin_sets_up_starts_and_stops_the_call_server(tmp_pa
 
 
 async def waiter(c):
-    """What bin/wait.mjs does: connect to the port the session left, and read the one answer."""
+    """What scripts/wait.mjs does: connect to the port the session left, and read the one answer."""
     port = int(next(CC.WAITERS.glob("*.port")).read_text())
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     writer.write(b"wait\n")

@@ -121,7 +121,7 @@
           },
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/wait.mjs\"",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/wait.mjs\"",
             "asyncRewake": true,
             "rewakeMessage": "Voice interaction",
             "timeout": 43200

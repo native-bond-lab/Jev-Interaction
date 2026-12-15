@@ -7,8 +7,9 @@ import test from 'node:test'
 import { commandPlan, filled } from './connect.mjs'
 
 test('a plugin option left empty does not hide the same setting in .env', () => {
-  assert.deepEqual(filled({ ASR_API_KEY: '', TTS_API_KEY: '${user_config.tts_api_key}', JUDGE_API_KEY: 'k', PATH: '/bin' }),
-    { JUDGE_API_KEY: 'k', PATH: '/bin' })
+  assert.deepEqual(filled({ CLAUDE_PLUGIN_OPTION_ASR_API_KEY: '', CLAUDE_PLUGIN_OPTION_TTS_API_KEY: '${user_config.tts_api_key}',
+    CLAUDE_PLUGIN_OPTION_JUDGE_API_KEY: 'k', PATH: '/bin' }),
+  { CLAUDE_PLUGIN_OPTION_JUDGE_API_KEY: 'k', JUDGE_API_KEY: 'k', PATH: '/bin' })
 })
 
 test('a configured Python venv starts the Claude connector without requiring its CLI shim on PATH', () => {
@@ -49,6 +50,6 @@ test('the Claude plugin invokes the packaged Node launcher instead of a shell-on
   const manifest = JSON.parse(fs.readFileSync(path.join(root, '.claude-plugin', 'plugin.json'), 'utf8'))
 
   assert.equal(manifest.mcpServers.jev.command, 'node')
-  assert.equal(manifest.mcpServers.jev.args[0], '${CLAUDE_PLUGIN_ROOT}/bin/connect.mjs')
-  assert.equal(fs.existsSync(path.join(root, 'bin', 'connect.mjs')), true)
+  assert.equal(manifest.mcpServers.jev.args[0], '${CLAUDE_PLUGIN_ROOT}/scripts/connect.mjs')
+  assert.equal(fs.existsSync(path.join(root, 'scripts', 'connect.mjs')), true)
 })

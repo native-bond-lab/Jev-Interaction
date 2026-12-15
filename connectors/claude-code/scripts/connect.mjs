@@ -44,8 +44,11 @@ export function commandPlan({ env = process.env, platform = process.platform, ho
 
 // A plugin option the user left empty arrives as an empty value (or as its own unfilled ${...} name): dropped, so
 // that the same setting in ~/.jev-interaction/.env is the one read.
+// A filled one is passed on under the setting's own name (CLAUDE_PLUGIN_OPTION_TTS_API_KEY -> TTS_API_KEY).
+const OPTION = 'CLAUDE_PLUGIN_OPTION_'
 export function filled(env) {
-  return Object.fromEntries(Object.entries(env).filter(([, v]) => v !== '' && !String(v).startsWith('${')))
+  const kept = Object.entries(env).filter(([, v]) => v !== '' && !String(v).startsWith('${'))
+  return Object.fromEntries([...kept, ...kept.filter(([k]) => k.startsWith(OPTION)).map(([k, v]) => [k.slice(OPTION.length), v])])
 }
 
 function main() {
