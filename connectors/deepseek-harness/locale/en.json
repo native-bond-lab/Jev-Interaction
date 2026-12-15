@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Jev Interaction",
+    "description": "Talk to DeepSeek Harness out loud. /interaction brings up a full-duplex voice companion that hands what you ask for to the session and tells you when it is done.",
+    "detail": "docs/DETAIL.md"
+  }
+}

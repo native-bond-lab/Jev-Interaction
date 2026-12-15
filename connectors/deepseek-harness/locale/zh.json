@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Jev Interaction 语音对话",
+    "description": "直接开口跟 DeepSeek Harness 说话。/interaction 唤起一个全双工的语音搭子：把你说的需求交给当前会话，做完了告诉你。",
+    "detail": "docs/DETAIL.md"
+  }
+}
