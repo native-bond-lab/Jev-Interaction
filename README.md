@@ -2,7 +2,7 @@
 
 # Jev-Interaction
 
-**System-One-controlled full-duplex voice interaction.**<br>Turn-taking as decisions you write — not a model you train.
+**Talk to your coding agent. It listens while it works.**<br>Full-duplex voice for Claude Code and DeepSeek Harness, on turn-taking you write — not a model you train.
 
 [中文](README.zh-CN.md) · [Cookbook](cookbook) · [Profiles](jev_interaction/profiles) · [Decisions](jev_interaction/judge/questions.py) · [Docs](#documentation)
 
@@ -17,9 +17,26 @@
 
 </div>
 
-> 🆕 **New: talk to your coding agent.** A plugin for Claude Code and DeepSeek Harness: say what you want, it
-> runs as a background task, and the voice tells you when it is done. [Get started ↓](#inside-a-coding-agent)
+## 🆕 Now a plugin for Claude Code and DeepSeek Harness
 
+Say what you want done. Your agent runs it in the background, tells you out loud how far it has got when you ask, and
+when it is done. Cut in at any time; it stays quiet while you think, and sleeps until it hears your voice again.
+
+| | Install | Start |
+|---|---|---|
+| **Claude Code** | `/plugin marketplace add native-bond-lab/Jev-Interaction`<br>`/plugin install interaction@jev-interaction` | `/interaction:start` |
+| **DeepSeek Harness** | `dsh plugin --profile tui add dsh-jev-interaction` | `/interaction` |
+
+Both run on one engine, installed once: `pipx install "jev-interaction[server,local]"`.
+
+- **Your agent, your models.** The talking is done by a fast model of the harness's own; no second subscription.
+- **Bring your own speech, or run it locally.** ElevenLabs, DashScope, Doubao, any OpenAI-compatible endpoint, or
+  models on your own machine with no key at all.
+- **Hands off the keyboard.** Permission prompts are read out and answered by voice; what you type still works.
+- **It knows your voice.** A colleague talking beside you neither wakes it nor gets an answer.
+
+Claude Code also has a skills-only edition, [`jev-voice`](connectors/claude-code-lite), with no MCP server and no
+hooks. More: [Inside a coding agent ↓](#inside-a-coding-agent) · [docs/harness.md](docs/harness.md)
 
 <img src="docs/cover.png" alt="Jev-Interaction — full-duplex voice, turn-taking you control" width="100%">
 

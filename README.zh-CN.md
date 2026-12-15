@@ -2,7 +2,7 @@
 
 # Jev-Interaction
 
-**由“系统一”掌控的全双工语音交互。**<br>轮次交互是写出来的决策，而不是训练出来的模型。
+**对着编程助手说话，它边干活边听。**<br>给 Claude Code 和 DeepSeek Harness 的全双工语音，轮次交互是写出来的决策，而不是训练出来的模型。
 
 [English](README.md) · [Cookbook](cookbook/README.zh-CN.md) · [任务配置](jev_interaction/profiles) · [决策题目](jev_interaction/judge/questions.py) · [文档](#文档)
 
@@ -17,8 +17,23 @@
 
 </div>
 
-> 🆕 **新功能：对着编程助手说话。** Claude Code、DeepSeek Harness 插件：说出要做的事，它在后台执行，做完用语音告诉你。[开始使用 ↓](#在编程助手里用)
+## 🆕 现在是 Claude Code 和 DeepSeek Harness 的插件
 
+说出要做的事，编程助手在后台执行；你问一句它就说做到哪了，做完用语音告诉你。随时可以打断，你思考时它不插嘴，没事时休眠，听到你的声音再醒。
+
+| | 安装 | 启动 |
+|---|---|---|
+| **Claude Code** | `/plugin marketplace add native-bond-lab/Jev-Interaction`<br>`/plugin install interaction@jev-interaction` | `/interaction:start` |
+| **DeepSeek Harness** | `dsh plugin --profile tui add dsh-jev-interaction` | `/interaction` |
+
+两个插件共用一个引擎，装一次：`pipx install "jev-interaction[server,local]"`。
+
+- **用你自己的助手和模型。** 说话的是助手自带的快模型，不用另外订阅。
+- **语音服务自己选，也可以全本地。** ElevenLabs、百炼、豆包、任何 OpenAI 兼容接口，或者跑在你自己机器上的模型，一把 key 都不用。
+- **手不用碰键盘。** 权限确认会念出来，用语音回答；想打字照样可以。
+- **认得你的声音。** 旁边同事说话，它不会醒，也不会答。
+
+Claude Code 另有一个只含技能的版本 [`jev-voice`](connectors/claude-code-lite)，不带 MCP 服务和钩子。更多：[在编程助手里用 ↓](#在编程助手里用) · [docs/harness.md](docs/harness.md)
 
 <img src="docs/cover.png" alt="Jev-Interaction — 全双工语音，可控的轮次交互" width="100%">
 
