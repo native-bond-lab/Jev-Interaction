@@ -123,7 +123,7 @@ choose the first time, speech recognition and synthesis by providers of your cho
 pipx install "jev-interaction[server,local]"
 # Claude Code:        /plugin marketplace add native-bond-lab/Jev-Interaction
 #                     /plugin install interaction@jev-interaction      then  /interaction:start
-# DeepSeek Harness:   dsh plugin --profile tui add <this repo>/connectors/deepseek-harness      then  /interaction
+# DeepSeek Harness:   dsh plugin --profile tui add dsh-jev-interaction      then  /interaction
 ```
 
 It can stay on all day (alpha in 0.5.0): quiet while you work, awake at your voice. It gets to know its owner's

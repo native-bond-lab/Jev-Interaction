@@ -100,7 +100,7 @@ await session.on_client({"type": "playback", "state": "idle"})
 pipx install "jev-interaction[server,local]"
 # Claude Code：        /plugin marketplace add native-bond-lab/Jev-Interaction
 #                      /plugin install interaction@jev-interaction      然后  /interaction:start
-# DeepSeek Harness：   dsh plugin --profile tui add <本仓库>/connectors/deepseek-harness      然后  /interaction
+# DeepSeek Harness：   dsh plugin --profile tui add dsh-jev-interaction      然后  /interaction
 ```
 
 它可以开一整天（0.5.0 里是 alpha）：你干活时它安静，你一开口它就醒。第一次通话它就认识主人的声音，之后越用越准，旁边同事说话既叫不醒它、它也不会接话（[docs/voiceprint.md](docs/voiceprint.md)，英文）；两次请求之间会话是空闲的，键盘还是你的。

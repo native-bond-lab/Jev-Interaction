@@ -13,10 +13,10 @@ what you ask for to the session, tells you how it is going and when it is done, 
 ## Install
 
     pipx install "jev-interaction[server,local]"        # or: uv tool install "jev-interaction[server,local]"
-    dsh plugin --profile tui add <this folder>           # the same with --profile web for `dsh web`
+    dsh plugin --profile tui add dsh-jev-interaction     # the same with --profile web for `dsh web`
 
-The plugin is not on npm yet, so it is added from a checkout of this repository
-(`connectors/deepseek-harness`). `dsh plugin add` puts it in the profile; nothing else is edited.
+The plugin is on npm as `dsh-jev-interaction`. `dsh plugin add` puts it in the profile; nothing else is edited. From a
+checkout of this repository, give the folder's absolute path instead (`<path>/connectors/deepseek-harness`).
 After updating the repository, update the plugin in the same profile and restart DSH so its cached plugin copy receives
 assistant progress updates from the current connector.
 

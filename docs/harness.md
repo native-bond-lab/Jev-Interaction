@@ -38,8 +38,8 @@ speech provider's). What you choose is kept in the same file. Then the session l
 ## Set it up in DeepSeek Harness
 
 1. Install the package: `pipx install "jev-interaction[server,local]"` or `uv tool install "jev-interaction[server,local]"`.
-2. Add the plugin to the profile you use, from a checkout of this repository (it is not on npm yet):
-   `dsh plugin --profile tui add <path>/connectors/deepseek-harness` (`--profile web` for `dsh web`).
+2. Add the plugin to the profile you use: `dsh plugin --profile tui add dsh-jev-interaction` (`--profile web` for
+   `dsh web`). From a checkout of this repository, give `<path>/connectors/deepseek-harness` instead.
 3. In a session: `/interaction`. `/interaction stop` ends it.
 
 After updating the repository, update the plugin in the same DSH profile and restart that profile. DSH keeps a profile
@@ -152,7 +152,7 @@ For whoever picks this up. Each of these was seen on a real run or is a known ga
 | stopping a task | Claude Code cannot be interrupted from outside and finishes its current turn |
 | other voices in the room | the local call has no voiceprint on; anyone's voice is heard and wakes it |
 | the generic speech adapters | `openai-compatible` recognition and synthesis are tested against a stand-in only, with no real service yet |
-| other harnesses | DeepSeek Harness's is checked in `dsh web` only, and it is not on npm. The hub's protocol for another one is at the top of `harness.py` |
+| other harnesses | DeepSeek Harness's is checked in `dsh web` only. The hub's protocol for another one is at the top of `harness.py` |
 | the fast model | it has to follow the `/task` convention, and a very small model may not. Nothing checks this at setup; a test line at first run could |
 | other systems | real calls checked on macOS; Windows support (process handling, key file permissions) is written but not tested in CI |
 
