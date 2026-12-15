@@ -55,3 +55,25 @@ test('a permission prompt is told by voice and answered by whichever comes first
   assert.equal(await spokenAllow, 'allowed-once')
   assert.equal(s.asks.size, 0)
 })
+
+test('a turn the user typed in the harness is told apart from one the voice pushed, in either order of events', () => {
+  const typed = (id, text) => ({ type: 'user/message', data: { id, source: { kind: 'user', rpcId: 'r1' }, content: [{ type: 'text', text }] } })
+  const ours = (id) => ({ type: 'user/message', data: { id, source: { kind: 'user' }, content: [{ type: 'text', text: 'run the tests' }] } })
+  const start = { type: 'turn/start', data: { turn: 1 } }
+  const end = { type: 'turn/end', data: { reason: { kind: 'completed' } } }
+  const state = { last: '', sent: new Set(['m1']), open: false, typed: null }
+
+  assert.deepEqual(mapSessionEvent(ours('m1'), state), [])                       // pushed by the voice
+  assert.deepEqual(mapSessionEvent(start, state), [{ type: 'turn_start', text: '', ours: true }])
+  mapSessionEvent(end, state)
+
+  assert.deepEqual(mapSessionEvent(typed('u1', 'rename the module'), state), [])  // typed, message first
+  assert.deepEqual(mapSessionEvent(start, state), [{ type: 'turn_start', text: 'rename the module', ours: false }])
+  mapSessionEvent(end, state)
+
+  assert.deepEqual(mapSessionEvent(start, state), [{ type: 'turn_start', text: '', ours: true }])   // typed, turn first
+  assert.deepEqual(mapSessionEvent(typed('u2', 'and add a test'), state), [{ type: 'turn_start', text: 'and add a test', ours: false }])
+
+  const reminder = { type: 'user/message', data: { id: 'x', source: { kind: 'todo-reminder' }, content: [] } }
+  assert.deepEqual(mapSessionEvent(reminder, state), [])                         // not something the user typed
+})

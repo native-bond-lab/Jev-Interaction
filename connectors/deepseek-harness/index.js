@@ -66,9 +66,22 @@ export function approval(s, tell, req, next) {
 
 export function mapSessionEvent(event, state) {
   const data = event?.data || {}
+  // Whose turn it is: one the voice pushed, or one the user typed in the harness themself. The harness says a turn
+  // began without its text; the text comes as a user message, ours when it carries an id we sent. The two may come
+  // in either order, so a typed message is kept for the turn about to start, or told at once to one already open.
+  if (event?.type === 'user/message') {
+    if (data.source?.kind !== 'user' || state.sent?.has(data.id)) return []
+    const typed = { type: 'turn_start', text: textOf(data).slice(0, 2000), ours: false }
+    if (state.open) return [typed]
+    state.typed = typed
+    return []
+  }
   if (event?.type === 'turn/start') {
     state.last = ''
-    return [{ type: 'turn_start', text: '', ours: true }]
+    state.open = true
+    const typed = state.typed
+    state.typed = null
+    return [typed || { type: 'turn_start', text: '', ours: true }]
   }
   if (event?.type === 'tool/call') {
     state.last = ''
@@ -87,6 +100,7 @@ export function mapSessionEvent(event, state) {
     const why = data.reason
     const error = why?.kind === 'error' ? why.error?.message || 'the turn failed'
       : why?.kind && why.kind !== 'completed' ? `the turn ended early (${why.kind})` : ''
+    state.open = false
     return [{ type: 'turn_end', text: state.last, ...(error ? { error } : {}) }]
   }
   return []
@@ -131,7 +145,7 @@ export async function selectHarness(origin, text) {
 }
 
 export function apply(ctx) {
-  const s = { server: null, origin: '', ws: null, agent: null, last: '', asks: new Map(), talks: new Map(), on: false }
+  const s = { server: null, origin: '', ws: null, agent: null, last: '', asks: new Map(), talks: new Map(), on: false, sent: new Set(), open: false, typed: null }
 
   // ---------------------------------------------------------------- the call server, started by the harness
   async function serve() {
@@ -199,12 +213,20 @@ export function apply(ctx) {
   }
   function fromHub(e) {
     const agent = s.agent
-    if (e.type === 'prompt' && agent) agent.followup(user(e.text))
-    else if (e.type === 'steer' && agent) agent.steer(user(e.text))          // reaches the turn at its next step
+    if (e.type === 'prompt' && agent) agent.followup(sent(e.text))
+    else if (e.type === 'steer' && agent) agent.steer(sent(e.text))          // reaches the turn at its next step
     else if (e.type === 'cancel' && agent) agent.cancel({ kind: 'user' })
     else if (e.type === 'answer') { const done = s.asks.get(e.id); if (done) done(e.behavior) }
     else if (e.type === 'talk') talk(e)
     else if (e.type === 'talk_stop') s.talks.get(e.id)?.abort()
+  }
+
+  // a message the voice sends into the session: remembered by its id, so the turn it starts is known as ours
+  function sent(text) {
+    const m = user(text)
+    s.sent.add(m.id)
+    if (s.sent.size > 200) s.sent.delete(s.sent.values().next().value)
+    return m
   }
 
   // ---------------------------------------------------------------- the talking, on the harness's own model
