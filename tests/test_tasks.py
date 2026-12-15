@@ -1162,17 +1162,17 @@ async def test_meeting_for_the_first_time_they_introduce_themselves_and_the_name
     await s.start()
     await settle()
     assert any("ask what to call them" in t.text for t in s.ledger.turns)              # both sides of an introduction
-    s.ledger.user("你好，叫我 Adam 就行。", "")
+    s.ledger.user("你好，叫我 Sam 就行。", "")
     s.llm.out = ("NONE",)
     await s._learn_name()
     assert not s.owner_name and not (tmp_path / "owner.json").exists()                 # nothing said yet: nothing kept
-    s.llm.out = ("Adam",)
+    s.llm.out = ("Sam",)
     await s._learn_name()
-    assert s.owner_name == "Adam" and "asked to be called Adam" in s.system
+    assert s.owner_name == "Sam" and "asked to be called Sam" in s.system
     from jev_interaction.judge import state as S
-    assert "The user is called Adam." in S.header(s.p, s.pace, s.ledger, 4, 200, "", s.owner_name)
+    assert "The user is called Sam." in S.header(s.p, s.pace, s.ledger, 4, 200, "", s.owner_name)
     s2, _, _ = scripted_session(embedder=FakeEmbedder(), owner_print=path)
-    assert s2.owner_name == "Adam" and "asked to be called Adam" in s2.system          # the next call knows who it is beside
+    assert s2.owner_name == "Sam" and "asked to be called Sam" in s2.system          # the next call knows who it is beside
 
 
 def test_a_kept_print_keeps_learning_and_tells_apart_someone_who_sounds_alike(tmp_path):

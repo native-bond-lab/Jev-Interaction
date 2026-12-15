@@ -541,7 +541,7 @@ async def test_the_local_call_plays_lines_in_order_and_says_what_was_heard_when_
 
         async def send(self, raw):
             self.sent.append(json.loads(raw) if isinstance(raw, str) else raw)
-    call_, ws = LocalCall(1, profile="pet", language="en"), Socket()
+    call_, ws = LocalCall(1, profile="voice", language="en"), Socket()
     call_.ws = ws
     assert await call_._on({"type": "line", "gen": 3, "id": "a", "text": "[softly] One two three four.", "audio": "/tts/a"})
     assert await call_._on({"type": "line", "gen": 3, "id": "b", "text": "Five six.", "audio": "/tts/b"})
@@ -585,7 +585,7 @@ async def test_a_silent_microphone_capture_reopens_with_the_same_device_and_reco
             pass
 
     recorder = Recorder()
-    call_ = LocalCall(1, profile="pet", language="en", recorder=recorder)
+    call_ = LocalCall(1, profile="voice", language="en", recorder=recorder)
     call_.CAPTURE_IDLE_S = 0.03
     call_.CAPTURE_CHECK_S = 0.005
     call_.CAPTURE_RETRY_S = 0.005
@@ -714,7 +714,7 @@ async def test_a_tts_stream_that_stalls_after_its_first_chunk_retries_and_releas
             return Response()
 
     recorder = Recorder()
-    call_ = LocalCall(1, profile="pet", language="en", recorder=recorder)
+    call_ = LocalCall(1, profile="voice", language="en", recorder=recorder)
     call_.LINE_IDLE_BUDGET_S = 0.1
     call_.NEXT_CHUNK_TIMEOUT_S = 0.05
     http, started = HTTP(), time.monotonic()
@@ -747,7 +747,7 @@ async def test_an_interrupted_tts_line_is_logged_as_cancelled_not_as_playback_fa
             self.events.append({"event": event, **data})
 
     recorder = Recorder()
-    call_ = LocalCall(1, profile="pet", language="en", recorder=recorder)
+    call_ = LocalCall(1, profile="voice", language="en", recorder=recorder)
     pieces = queue.Queue()
     interrupted = asyncio.Event()
 
@@ -805,7 +805,7 @@ async def test_a_line_interrupted_while_waiting_for_playback_is_not_also_logged_
             return Response()
 
     recorder = Recorder()
-    call_ = LocalCall(1, profile="pet", language="en", recorder=recorder)
+    call_ = LocalCall(1, profile="voice", language="en", recorder=recorder)
 
     async def interrupt_while_playing(mine, status):
         call_._drop(reason="user_interruption")
@@ -851,7 +851,7 @@ async def test_claude_codes_own_model_talks_through_one_open_command_line(tmp_pa
     fake = tmp_path / "claude"
     fake.write_text(FAKE_CLAUDE)
     r = ClaudeCodeResponder(model="haiku", command=[sys.executable, str(fake)])
-    first = [{"role": "system", "content": "You are Biscuit."}, {"role": "user", "content": "[event: they spoke]\nHello?"}]
+    first = [{"role": "system", "content": "You are Echo."}, {"role": "user", "content": "[event: they spoke]\nHello?"}]
     assert [x async for x in r.lines(first)] == ["Sure thing.", "On it."]
     more = [*first, {"role": "assistant", "content": "Sure thing.\nOn it."}, {"role": "user", "content": "(background task 1 started)"},
             {"role": "user", "content": "[event: they spoke]\nHow far is it?"}]
@@ -863,7 +863,7 @@ async def test_claude_codes_own_model_talks_through_one_open_command_line(tmp_pa
     log = [json.loads(x) for x in (tmp_path / "claude.log").read_text().splitlines()]
     assert len([x for x in log if isinstance(x, list)]) == 1             # one process for the whole call
     argv = log[0]
-    assert argv[argv.index("--model") + 1] == "haiku" and argv[argv.index("--system-prompt") + 1].startswith("You are Biscuit.\n\nEverything you write here is said aloud")
+    assert argv[argv.index("--model") + 1] == "haiku" and argv[argv.index("--system-prompt") + 1].startswith("You are Echo.\n\nEverything you write here is said aloud")
     assert argv[argv.index("--tools") + 1] == "" and "--strict-mcp-config" in argv
     heard = [x["heard"] for x in log if isinstance(x, dict)]
     assert heard[0] == "[event: they spoke]\nHello?"
@@ -947,13 +947,13 @@ async def test_the_talking_is_done_on_the_model_of_a_harness_that_lends_it():
     out = []
 
     async def talk():
-        msgs = [{"role": "system", "content": "You are Biscuit."}, {"role": "user", "content": "[event: they spoke]\nHello?"}]
+        msgs = [{"role": "system", "content": "You are Echo."}, {"role": "user", "content": "[event: they spoke]\nHello?"}]
         async for line in r.lines(msgs, max_tokens=60):
             out.append(line)
     job = asyncio.create_task(talk())
     await settle()
     ask = sent[-1]
-    assert ask["type"] == "talk" and ask["system"] == "You are Biscuit." and ask["max_tokens"] == 60
+    assert ask["type"] == "talk" and ask["system"] == "You are Echo." and ask["max_tokens"] == 60
     assert ask["messages"] == [{"role": "user", "content": "[event: they spoke]\nHello?"}]
     hub.post(link, {"type": "talk_line", "id": ask["id"], "text": "Hey."})
     hub.post(link, {"type": "talk_line", "id": ask["id"], "text": "What's up?"})

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **One persona for the coding agent's voice, `voice`.** The desk-pet personas `pet` and `pet_zh` are gone: the
+  plugins are a voice interaction layer and nothing else. The persona is written in English and speaks the language
+  the user speaks. `JEV_LOCAL_PROFILE` still picks another.
+- The plugins carry the project's logo as their icon.
+
 ## 0.5.1 — 2026-12-15 (alpha)
 
 Settings named for the role they play, keys asked for the plugin's own way, and models on your own machine.

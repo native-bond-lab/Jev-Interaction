@@ -25,10 +25,11 @@ FRAME = 6400                     # 200 ms of 16 kHz mono PCM16: what the call ta
 
 
 def profile_for(language: str | None = None) -> tuple[str, str]:
-    """(persona, language) for the call: JEV_LOCAL_PROFILE, or the desk companion in the user's language."""
+    """(persona, language) for the call: JEV_LOCAL_PROFILE, or the coding agent's voice (one persona, written in English,
+    which speaks the language the user speaks)."""
     lang = (language or os.getenv("JEV_LANGUAGE") or os.getenv("LANG") or "en").lower()
     zh = lang.startswith("zh")
-    return os.getenv("JEV_LOCAL_PROFILE") or ("pet_zh" if zh else "pet"), "zh" if zh else "en"
+    return os.getenv("JEV_LOCAL_PROFILE") or "voice", "zh" if zh else "en"
 
 
 def encoded(miniaudio, media: str):

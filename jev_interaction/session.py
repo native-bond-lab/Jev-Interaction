@@ -538,7 +538,7 @@ class Session:
                 self._answer_tail_words()
                 if self.hanging_up:
                     await self.send(type="hangup")
-        elif msg.get("type") == "sleep":          # the client puts it to sleep (a key, a click on the pet) ...
+        elif msg.get("type") == "sleep":          # the client puts it to sleep (a key, a click) ...
             await self.sleep("client")
         elif msg.get("type") == "wake":           # ... or wakes it
             await self.wake("client")
