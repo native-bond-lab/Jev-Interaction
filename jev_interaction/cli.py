@@ -171,6 +171,13 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--hub", help="a call server's hub to join as it is (a test); by default one is found or started")
     c.add_argument("--cwd", help="the project folder of the harness's session")
     c.set_defaults(run=lambda a: __import__("jev_interaction.connectors.claude_code", fromlist=["main"]).main(a.hub, a.cwd))
+    g = sub.add_parser("agent", help="voice interaction for a coding agent that only runs commands: listen, say, setup, stop")
+    g.add_argument("tool", choices=["listen", "say", "setup", "stop", "serve"])
+    g.add_argument("words", nargs="*", help='say: what to tell the user; setup: NAME=value ...')
+    g.add_argument("--task", help="say: the number of the task this answers, as listen gave it")
+    g.add_argument("--cwd", help="the project folder of the agent's session (default: where the command runs)")
+    g.add_argument("--wait", type=float, default=0, help="listen: give up after this many seconds (default: wait until asked)")
+    g.set_defaults(run=lambda a: __import__("jev_interaction.connectors.agent", fromlist=["main"]).main(a))
     a = ap.parse_args(argv)
     return a.run(a)
 

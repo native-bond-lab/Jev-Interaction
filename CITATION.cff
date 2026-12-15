@@ -17,7 +17,7 @@ authors:
 repository-code: "https://github.com/native-bond-lab/Jev-Interaction"
 url: "https://huggingface.co/spaces/pupunpu/Jev-Interaction"
 license: Apache-2.0
-version: "0.5.1"
+version: "0.5.2"
 date-released: "2026-12-14"
 keywords:
   - full-duplex

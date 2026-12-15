@@ -1,0 +1,17 @@
+{
+  "name": "jev-voice",
+  "version": "0.5.2",
+  "description": "Talk to Claude Code out loud. /jev-voice:start brings up a full-duplex voice companion that hears you, hands what you ask for to this session, and tells you when it is done. Skills only: it runs the jev-interaction command you installed.",
+  "icon": "./.claude-plugin/icon.png",
+  "author": {
+    "name": "Native Bond Lab"
+  },
+  "homepage": "https://github.com/native-bond-lab/Jev-Interaction",
+  "repository": "https://github.com/native-bond-lab/Jev-Interaction",
+  "license": "Apache-2.0",
+  "keywords": [
+    "voice",
+    "interaction",
+    "full-duplex"
+  ]
+}

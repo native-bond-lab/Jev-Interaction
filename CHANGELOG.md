@@ -1,7 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.5.2 — 2026-12-15 (alpha)
 
+- **A skills-only plugin for Claude Code, `jev-voice`.** Claude's plugin directory takes an MCP server and hooks from
+  verified organizations only, so there is a second plugin with neither: two skills that have Claude run
+  `jev-interaction agent listen | say | setup | stop` itself (`connectors/agent.py`; one small process per project
+  folder holds the link to the call server). Any agent that can run a command can use the same four. It hears a task
+  start and its outcome; the step-by-step progress, typed turns and spoken permission prompts are the full plugin's.
 - **One persona for the coding agent's voice, `voice`.** The desk-pet personas `pet` and `pet_zh` are gone: the
   plugins are a voice interaction layer and nothing else. The persona is written in English and speaks the language
   the user speaks. `JEV_LOCAL_PROFILE` still picks another.

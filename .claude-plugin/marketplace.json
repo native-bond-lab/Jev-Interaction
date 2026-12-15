@@ -11,6 +11,11 @@
       "name": "interaction",
       "source": "./connectors/claude-code",
       "description": "Talk to Claude Code out loud: /interaction:start brings up a full-duplex voice companion for the session."
+    },
+    {
+      "name": "jev-voice",
+      "source": "./connectors/claude-code-lite",
+      "description": "Talk to Claude Code out loud, skills only: /jev-voice:start has Claude run the jev-interaction command you installed. No MCP server, no hooks."
     }
   ]
 }

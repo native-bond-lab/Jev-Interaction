@@ -314,6 +314,7 @@ class Connector:
         self.waits = None                         # the server the session's waiter connects to (rewakes)
         self.waiter: asyncio.Task | None = None   # the one waiter that gets the next request: the newest
         self.keys: set[str] = set()               # the names the waiter may look this server up by
+        self.loop = False                         # no hook wakes this session: it waits in `listen` (connectors/agent.py)
         self._lock = threading.Lock()
 
     def note(self, what: str, **more) -> None:
@@ -457,7 +458,7 @@ class Connector:
                         "user; when it has answered, call listen again. One after the other: listen waits.")
             self.turn = None
             await self.to_hub({"type": "turn_end", "text": ""})
-        if rewakes():                             # the session goes idle; its waiter brings the next request (hooks.json)
+        if rewakes() and not self.loop:           # the session goes idle; its waiter brings the next request (hooks.json)
             await self.open_waits()
             if self.prompts.empty():
                 return VOICE_ON

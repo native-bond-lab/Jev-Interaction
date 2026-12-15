@@ -16,7 +16,9 @@ when the session ends.
 1. Install the package where Claude Code can find it: `pipx install "jev-interaction[server,local]"` or
    `uv tool install "jev-interaction[server,local]"`. The Claude Code command line has to be signed in (`claude`, then `/login`).
 2. In Claude Code: `/plugin marketplace add native-bond-lab/Jev-Interaction`, then
-   `/plugin install interaction@jev-interaction`.
+   `/plugin install interaction@jev-interaction`. (`jev-voice@jev-interaction` is the same voice with skills only:
+   no MCP server, no hooks, Claude runs the `jev-interaction agent` command itself. See
+   [connectors/claude-code-lite](../connectors/claude-code-lite).)
 3. Run `/interaction:start`.
 
 The first time, the session asks you what to use, in Claude Code itself:
