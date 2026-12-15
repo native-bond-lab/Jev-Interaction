@@ -7,9 +7,9 @@
     python tools/judge_bench.py --decisions --held-out   # the same on a second set kept apart from wording edits
                                                 # (tools/judge_cases_heldout.py)
 
-JEV_PROVIDER=bailian sends the Bailian question set (judge/bailian.py) the way the engine does with that setting.
+JUDGE_QUESTIONS=bailian sends the Bailian question set (judge/bailian.py) the way the engine does with that setting.
 
-It uses the judge from your settings (JEV_API_KEY, JEV_URL, JEV_MODEL, JEV_HEADERS), so the numbers are for your judge
+It uses the judge from your settings (JUDGE_API_KEY, JUDGE_URL, JUDGE_MODEL, JUDGE_HEADERS), so the numbers are for your judge
 from your network. Two measurements:
 
   judgement   160 made-up pauses, 80 Chinese and 80 English, half of them a finished sentence and half cut off
@@ -303,7 +303,7 @@ async def main():
     paths.load_env()
     global PROVIDER
     import os
-    PROVIDER = os.getenv("JEV_PROVIDER") or "jev"
+    PROVIDER = os.getenv("JUDGE_QUESTIONS") or os.getenv("JEV_PROVIDER") or "jev"
     judge = BothOrders(JevClient()) if args.both_orders else JevClient()
     if args.decisions:
         print(f"judge: {judge.model} at {judge.url.split('/')[2].split('.', 1)[-1]} · questions: {PROVIDER} · turn wording: "

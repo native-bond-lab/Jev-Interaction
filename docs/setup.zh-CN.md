@@ -8,14 +8,14 @@
 
 | | 推荐（海外），在我们产品的规模化通话里验证过 | 推荐（中国大陆） |
 |---|---|---|
-| 法官 | Jev | 百炼 `decision-model-preview`，同一套协议（要设 `JEV_PROVIDER=bailian`；实测结果见 [cookbook](../cookbook/stacks.md#the-judge-on-the-mainland)） |
+| 法官 | Jev | 百炼 `decision-model-preview`，同一套协议（要设 `JUDGE_QUESTIONS=bailian`；实测结果见 [cookbook](../cookbook/stacks.md#the-judge-on-the-mainland)） |
 | 大模型 | grok-4.3，关闭思考，温度 0.7 | 通过百炼调用 qwen-plus |
 | 语音识别 | ElevenLabs Scribe v3 Live | Paraformer realtime v2 |
 | 音色 | ElevenLabs eleven_v4_turbo（音频标签） | CosyVoice v2，每个角色可配音色（纯文字） |
-| 需要的密钥 | Jev、语言模型（xAI）、TTS（ElevenLabs；`TTS_API_KEY`） | 一把百炼（DashScope）密钥 |
-| 现成的配置文件 | `.env.example` 末尾 | [`deploy/mainland-china.env`](../deploy/mainland-china.env)：复制成 `.env`，填两个值 |
+| 需要的密钥 | Jev、语言模型（xAI）、识别和音色（ElevenLabs；`ASR_API_KEY`、`TTS_API_KEY`） | 一把百炼（DashScope）密钥 |
+| 现成的配置文件 | `.env.example` 末尾 | [`deploy/mainland-china.env`](../deploy/mainland-china.env)：复制成 `.env`，填上密钥和你业务空间的地址 |
 
-**在哪边就整列用哪边的。** 在中国大陆，四个节点全用国内能直接访问的服务；在海外，全用海外的。我们不建议靠代理或科学上网去连海外服务：每次判断都是几十毫秒的一来一回，绕路会让通话又慢又不稳。（`JEV_PROXY` 只是给直连不上法官时临时试用的，不算一种配置。）
+**在哪边就整列用哪边的。** 在中国大陆，四个节点全用国内能直接访问的服务；在海外，全用海外的。我们不建议靠代理或科学上网去连海外服务：每次判断都是几十毫秒的一来一回，绕路会让通话又慢又不稳。（`JUDGE_PROXY` 只是给直连不上法官时临时试用的，不算一种配置。）
 
 **预设。** `JEV_PRESET=recommended`（默认）是我们产品现在用的时间参数；`tested` 在此基础上打开[测过的旋钮](benchmarks.zh-CN.md)；`default` 是库的默认值。代码里用 `jev_interaction.preset("recommended", language="zh")`（旧名 `production` 仍可用）。每个参数的作用见 [cookbook/parameters.md](../cookbook/parameters.md)。
 

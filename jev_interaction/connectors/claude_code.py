@@ -49,6 +49,7 @@ from ..harness import needs, where
 
 HARNESS = "Claude Code"          # whose plugin started this: `be` sets these for another harness
 TALKER = "claude-code"           # the responder that is that harness's own model (adapters/registry.py)
+CONFIGURE = "/plugin configure interaction@jev-interaction"   # where Claude Code asks for the plugin's keys
 FAST = "haiku"                   # a fast model of its own, as an example in what the session is told
 SERVER = "jev"
 LISTEN_S = 45 * 60               # a listen call ends after this with "nobody asked"; under the server's tool time limit
@@ -261,8 +262,9 @@ class Service:
                 keep({k: "" for k in keys})       # the keys' names are in the file, waiting for their values
             self.stop()                           # it is started again, with what they chose, at the next listen
             ask = (f"Ask the user to choose, then call setup with their choices:\n{said}\n" if choose else "")
-            key = (f"Keys are not typed into this conversation. Tell the user to fill in {', '.join(keys)} in the file "
-                   f"{env_file()} (the names are already there).\n" if keys else "")
+            key = (f"Keys are not typed into this conversation. Tell the user to give {', '.join(keys)} in the plugin's "
+                   f"own options ({CONFIGURE}, kept in the system keychain; then restart Claude Code), or to fill "
+                   f"them in in the file {env_file()} (the names are already there).\n" if keys else "")
             return "", f"voice interaction is not set up yet.\n{ask}{key}When that is done, call listen again"
         return url, ""
 
@@ -471,7 +473,8 @@ class Connector:
         """Keep what the user chose. A key is refused: it does not go through the conversation."""
         secret = [k for k in values if re.search(r"KEY|TOKEN|SECRET|PASSWORD", str(k), re.I)]
         if secret:
-            return f"Not kept: {', '.join(secret)} is a key. Keys go in {env_file()}, typed there by the user, not here."
+            return (f"Not kept: {', '.join(secret)} is a key. Keys go in the plugin's own options ({CONFIGURE}) or in "
+                    f"{env_file()}, typed there by the user, not here.")
         bad = [k for k in values if not re.fullmatch(r"[A-Z][A-Z0-9_]*", str(k))]
         if bad or not values:
             return "Not kept: give setting names and values, for example {\"JEV_FAST_MODEL\": \"" + FAST + "\"}."

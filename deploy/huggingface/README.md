@@ -21,10 +21,10 @@ Calls need keys: add these as Space secrets (`push_hf_space.sh` sets the limits 
 
 | secret | value |
 |---|---|
-| `JEV_API_KEY` | your Jev key |
+| `JUDGE_API_KEY` | the judge's key (Jev's by default) |
 | `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` | any OpenAI-compatible endpoint |
-| `ASR_PROVIDER`, `TTS_PROVIDER` | `elevenlabs` or `dashscope` (no default) |
-| `TTS_API_KEY`, `TTS_VOICE_ID` / `DASHSCOPE_API_KEY` | the keys for the providers you picked |
+| `ASR_PROVIDER`, `TTS_PROVIDER` | `elevenlabs`, `dashscope`, `volcengine`, `openai-compatible`; `sherpa` (recognition) and `edge` (voice) need no key (no default) |
+| `ASR_API_KEY`, `TTS_API_KEY`, `TTS_VOICE_ID` | the keys for the speech providers you picked, each named for its node (one provider for both: the same key twice) |
 | `TTS_VOICES` | optional, a voice per persona: `companion=<voice id>,vera=<voice id>` |
 | `MAX_CONCURRENT_CALLS` | e.g. `4`: every call is billed to the keys above |
 | `MAX_CALL_SECONDS` | e.g. `300` |

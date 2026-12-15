@@ -15,6 +15,7 @@ import uuid
 
 import websockets
 
+from ..env import TTS_KEYS, env
 from .dashscope_asr import DASHSCOPE_WS
 
 
@@ -40,7 +41,7 @@ class CosyVoiceTTS:
     def __init__(self, voice: str | None = None, model: str | None = None, api_key: str | None = None, sample_rate: int = 24000):
         self.voice = voice or os.getenv("DASHSCOPE_TTS_VOICE", "longxiaochun_v2")
         self.model = model or os.getenv("DASHSCOPE_TTS_MODEL", "cosyvoice-v2")
-        self.key = api_key or os.getenv("DASHSCOPE_API_KEY", "")
+        self.key = api_key or env(*TTS_KEYS["dashscope"])
         self.sr = sample_rate
 
     async def audio(self, text: str):

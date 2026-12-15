@@ -20,7 +20,9 @@ from dataclasses import dataclass, field
 from importlib.metadata import entry_points
 from typing import Any
 
-KINDS = {"judge": ("Judge", "法官 (Jev)"), "llm": ("Language model", "大模型"),
+from ..env import ASR_KEYS, JUDGE_KEY, TTS_KEYS, env, is_local
+
+KINDS = {"judge": ("Judge", "法官"), "llm": ("Language model", "大模型"),
          "asr": ("Speech recognition", "语音识别"), "tts": ("Speech synthesis", "语音合成")}
 SELECTOR = {"asr": "ASR_PROVIDER", "tts": "TTS_PROVIDER",     # nodes with a choice of provider, and the setting that picks it
             "llm": "LLM_PROVIDER", "judge": "JUDGE_PROVIDER"}  # (the language model has a default: any OpenAI-compatible
@@ -310,7 +312,17 @@ def _openai_judge(**options):
 
 
 def _local_llm() -> bool:
-    return any(h in os.getenv("LLM_BASE_URL", "") for h in ("localhost", "127.0.0.1", "0.0.0.0"))
+    return is_local(os.getenv("LLM_BASE_URL", ""))
+
+
+def _key(kind: str, provider: str):
+    """Whether this node's key is still to give: not when any name it is read from is set (env.py)."""
+    names = (ASR_KEYS if kind == "asr" else TTS_KEYS)[provider]
+    return lambda: not env(*names)
+
+
+def _judge_key() -> bool:
+    return not env(*JUDGE_KEY) and not is_local(env("JUDGE_URL", "JEV_URL"))
 
 
 def _eleven_style() -> str:
@@ -333,34 +345,37 @@ def legacy_env() -> None:
 
 legacy_env()
 
-ELEVEN_KEY = Setting("TTS_API_KEY", "TTS API key", "TTS 密钥", secret=True, required=True)
-DASHSCOPE_KEY = Setting("DASHSCOPE_API_KEY", "DashScope API key", "百炼（DashScope）密钥", secret=True, required=True)
+# A key is named for the node it serves (ASR_API_KEY, TTS_API_KEY, JUDGE_API_KEY), whoever the provider is: recognition
+# from one provider and the voice from another each have their own. One provider's key for both is given twice, or
+# once under the provider's own older name, which both still read (env.py).
 ELEVEN = {"docs": "elevenlabs.io/app/settings/api-keys", "key_pattern": r"^sk_[0-9a-f]{20,}$"}
 DASHSCOPE = {"docs": "bailian.console.aliyun.com", "key_pattern": r"^sk-[0-9a-f]{20,}$"}
 
 register("judge", "jev", _jev, [
-    Setting("JEV_API_KEY", "Jev API key", "Jev 密钥", secret=True, required=True),
-    Setting("JEV_MODEL", "Model", "模型", default="jev-latest"),
+    Setting("JUDGE_API_KEY", "Judge API key", "法官密钥", secret=True, required=_judge_key),
+    Setting("JUDGE_MODEL", "Model", "模型", default="jev-latest"),
     # another service that speaks the same protocol (cookbook/stacks.md): its endpoint, and any header it asks for
-    Setting("JEV_URL", "Endpoint", "接口地址", default="https://api.typesafe.ai/v1/systemone"),
-    Setting("JEV_HEADERS", "Extra request headers (JSON)", "额外请求头（JSON）", hint='{"header-name": "value"}'),
-    Setting("JEV_PROXY", "Reached through: (direct) | a proxy URL", "走哪里：（直连）| 代理地址", hint="http://127.0.0.1:1087"),
-    Setting("JEV_TURN_QUESTION", "End-of-turn wording: engine | last_words", "「说完没」的问法：engine | last_words", default="engine"),
-    Setting("JEV_PROVIDER", "Question wording for: jev | bailian", "问法按哪家法官：jev | bailian", default="jev")],
+    Setting("JUDGE_URL", "Endpoint", "接口地址", default="https://api.typesafe.ai/v1/systemone"),
+    Setting("JUDGE_HEADERS", "Extra request headers (JSON)", "额外请求头（JSON）", hint='{"header-name": "value"}'),
+    Setting("JUDGE_PROXY", "Reached through: (direct) | a proxy URL", "走哪里：（直连）| 代理地址", hint="http://127.0.0.1:1087"),
+    Setting("JUDGE_TURN_QUESTION", "End-of-turn wording: engine | last_words", "「说完没」的问法：engine | last_words", default="engine"),
+    Setting("JUDGE_QUESTIONS", "Question wording for: jev | bailian", "问法按哪家法官：jev | bailian", default="jev")],
     label="Jev", docs="console.typesafe.ai")
 register("judge", "openai-compatible", _openai_judge, [
-    Setting("JUDGE_BASE_URL", "Endpoint (OpenAI-compatible)", "接口地址（兼容 OpenAI）", required=True),
+    Setting("JUDGE_BASE_URL", "Endpoint (OpenAI-compatible)", "接口地址（兼容 OpenAI）",
+            required=lambda: not env("JUDGE_BASE_URL", "LLM_BASE_URL")),
     Setting("JUDGE_API_KEY", "API key", "密钥", secret=True),
-    Setting("JUDGE_MODEL", "Model", "模型", required=True),
+    Setting("JUDGE_MODEL", "Model", "模型", required=lambda: not env("JUDGE_MODEL", "LLM_MODEL")),
     Setting("JUDGE_EXTRA_BODY", "Extra request body (JSON)", "额外请求体（JSON）", hint='{"enable_thinking": false}'),
-    Setting("JEV_TURN_QUESTION", "End-of-turn wording: engine | last_words", "「说完没」的问法：engine | last_words", default="engine"),
-    Setting("JEV_PROVIDER", "Question wording for: jev | bailian", "问法按哪家法官：jev | bailian", default="jev")],
+    Setting("JUDGE_TURN_QUESTION", "End-of-turn wording: engine | last_words", "「说完没」的问法：engine | last_words", default="engine"),
+    Setting("JUDGE_QUESTIONS", "Question wording for: jev | bailian", "问法按哪家法官：jev | bailian", default="jev")],
     label="OpenAI-compatible chat model")
 register("llm", "openai-compatible", _openai_compat, [
     Setting("LLM_BASE_URL", "Endpoint (OpenAI-compatible)", "接口地址（兼容 OpenAI）", required=True),
     Setting("LLM_API_KEY", "API key", "密钥", secret=True, required=lambda: not _local_llm()),
     Setting("LLM_MODEL", "Model", "模型", required=True),
     Setting("LLM_TEMPERATURE", "Temperature", "温度", default="0.7"),
+    Setting("LLM_EXTRA_BODY", "Extra request body (JSON)", "额外请求体（JSON）", hint='{"enable_thinking": false}'),
     Setting("LLM_PROXY", "Reached through: (system) | direct | a proxy URL", "走哪里：（系统）| direct | 代理地址",
             hint="http://127.0.0.1:1087")], label="OpenAI-compatible")
 register("llm", "claude-code", _claude_code, [
@@ -370,17 +385,21 @@ register("llm", "harness", _harness, [
     Setting("JEV_FAST_MODEL", "Fast model for talking (one of the harness's own, as provider/model)",
             "说话用的快模型（harness 自己的模型，写成 服务商/模型）", required=True)], label="The harness's own model")
 register("asr", "elevenlabs", _scribe, [
-    ELEVEN_KEY, Setting("ELEVENLABS_ASR_MODEL", "Model", "模型", default="scribe_v3_live")], label="ElevenLabs Scribe", **ELEVEN)
+    Setting("ASR_API_KEY", "ASR API key", "识别密钥", secret=True, required=_key("asr", "elevenlabs")),
+    Setting("ELEVENLABS_ASR_MODEL", "Model", "模型", default="scribe_v3_live")], label="ElevenLabs Scribe", **ELEVEN)
 register("asr", "dashscope", _paraformer, [
-    DASHSCOPE_KEY, Setting("DASHSCOPE_ASR_MODEL", "Model", "模型", default="paraformer-realtime-v2")],
+    Setting("ASR_API_KEY", "ASR API key (DashScope)", "识别密钥（百炼 DashScope）", secret=True, required=_key("asr", "dashscope")),
+    Setting("DASHSCOPE_ASR_MODEL", "Model", "模型", default="paraformer-realtime-v2")],
     label="Paraformer (Alibaba Cloud Bailian)", **DASHSCOPE)
 register("tts", "elevenlabs", _eleven_tts, [
-    ELEVEN_KEY, Setting("TTS_VOICE_ID", "Voice ID", "音色 ID", required=True, hint="elevenlabs.io/app/voice-library"),
+    Setting("TTS_API_KEY", "TTS API key", "合成密钥", secret=True, required=_key("tts", "elevenlabs")),
+    Setting("TTS_VOICE_ID", "Voice ID", "音色 ID", required=True, hint="elevenlabs.io/app/voice-library"),
     Setting("ELEVENLABS_TTS_MODEL", "Model", "模型", default="eleven_v4_turbo"),
     Setting("TTS_PROXY", "Reached through: (system) | direct | a proxy URL", "走哪里：（系统）| direct | 代理地址",
             hint="direct")], label="ElevenLabs", speech=_eleven_style, **ELEVEN)
 register("tts", "dashscope", _cosyvoice, [
-    DASHSCOPE_KEY, Setting("DASHSCOPE_TTS_VOICE", "Voice", "音色", default="longxiaochun_v2"),
+    Setting("TTS_API_KEY", "TTS API key (DashScope)", "合成密钥（百炼 DashScope）", secret=True, required=_key("tts", "dashscope")),
+    Setting("DASHSCOPE_TTS_VOICE", "Voice", "音色", default="longxiaochun_v2"),
     Setting("DASHSCOPE_TTS_MODEL", "Model", "模型", default="cosyvoice-v2")], label="CosyVoice (Alibaba Cloud Bailian)", **DASHSCOPE)
 # any service that speaks the OpenAI audio API (adapters/openai_speech.py): OpenAI, Groq, SiliconFlow, a local Whisper or
 # Kokoro server... The key is optional: a server on this machine asks for none
@@ -410,23 +429,24 @@ DOUBAO = {"docs": "console.volcengine.com/speech/app",
           "key_pattern": r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"}
 
 
-def _doubao_key() -> bool:
-    return bool(os.getenv("DOUBAO_API_KEY") or os.getenv("DOUBAO_ASR_API_KEY") or os.getenv("DOUBAO_TTS_API_KEY")
-                or (os.getenv("DOUBAO_APP_ID") and os.getenv("DOUBAO_ACCESS_TOKEN")))
+def _doubao_auth(kind: str) -> list:
+    names = (ASR_KEYS if kind == "asr" else TTS_KEYS)["volcengine"]
+    return [
+        Setting(names[0], "Voice API key", "语音 API Key", secret=True,
+                required=lambda: not (env(*names) or (os.getenv("DOUBAO_APP_ID") and os.getenv("DOUBAO_ACCESS_TOKEN")))),
+        *DOUBAO_AUTH]
 
 
 DOUBAO_AUTH = [
-    Setting("DOUBAO_API_KEY", "Voice API key (recognition and synthesis)", "语音 API Key（识别与合成共用）", secret=True,
-            required=lambda: not _doubao_key()),
     Setting("DOUBAO_APP_ID", "App ID (old console, with the access token)", "App ID（旧版控制台，配 Access Token）"),
     Setting("DOUBAO_ACCESS_TOKEN", "Access token (old console, with the app ID)", "Access Token（旧版控制台，配 App ID）", secret=True)]
 register("asr", "volcengine", _doubao_asr, [
-    *DOUBAO_AUTH,
+    *_doubao_auth("asr"),
     Setting("DOUBAO_ASR_RESOURCE_ID", "Streaming recognition resource ID", "流式识别资源 ID", default="volc.seedasr.sauc.duration"),
     Setting("DOUBAO_ASR_SILENCE_MS", "Finalize a segment after (ms)", "分句判停静音（毫秒）", default="400")],
     label="Doubao Voice (Volcengine) streaming ASR", **DOUBAO)
 register("tts", "volcengine", _doubao_tts, [
-    *DOUBAO_AUTH,
+    *_doubao_auth("tts"),
     Setting("DOUBAO_TTS_RESOURCE_ID", "Synthesis resource ID", "合成资源 ID", default="seed-tts-2.0"),
     Setting("DOUBAO_TTS_VOICE", "Voice ID", "音色 ID", required=True, hint="zh_female_shuangkuaisisi_uranus_bigtts")],
     label="Doubao Voice (Volcengine) synthesis", **DOUBAO)

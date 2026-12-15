@@ -42,6 +42,12 @@ export function commandPlan({ env = process.env, platform = process.platform, ho
   return null
 }
 
+// A plugin option the user left empty arrives as an empty value (or as its own unfilled ${...} name): dropped, so
+// that the same setting in ~/.jev-interaction/.env is the one read.
+export function filled(env) {
+  return Object.fromEntries(Object.entries(env).filter(([, v]) => v !== '' && !String(v).startsWith('${')))
+}
+
 function main() {
   const argv = process.argv.slice(2)
   const cwdAt = argv.indexOf('--cwd')
@@ -53,7 +59,7 @@ function main() {
     return
   }
 
-  const child = spawn(plan.command, plan.args, { stdio: 'inherit', windowsHide: true, cwd })
+  const child = spawn(plan.command, plan.args, { stdio: 'inherit', windowsHide: true, cwd, env: filled(process.env) })
   const stop = () => {
     if (child.exitCode === null) child.kill()
   }

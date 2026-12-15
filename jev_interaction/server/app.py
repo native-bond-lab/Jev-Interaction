@@ -33,6 +33,7 @@ from jev_interaction import Profile  # noqa: E402  (after .env, so adapters read
 from jev_interaction import harness as H  # noqa: E402
 from jev_interaction import preset as preset_config  # noqa: E402
 from jev_interaction.adapters import best_embedder, best_sound, best_vad, registry  # noqa: E402
+from jev_interaction.env import env  # noqa: E402
 from jev_interaction.recorder import Recorder  # noqa: E402
 from jev_interaction.server import personas as PERSONAS  # noqa: E402
 from jev_interaction.server import settings as S  # noqa: E402
@@ -198,7 +199,7 @@ def health():
     llm = f"{os.getenv('LLM_MODEL', '')} @ {os.getenv('LLM_BASE_URL', '')}" if os.getenv("LLM_BASE_URL") else None
     return {"ready": not missing, "missing": missing, "preset": os.getenv("JEV_PRESET", "recommended"),
             "vad": VAD_NAME, "voiceprint": voiceprint_state(), "sound": sound_state(),
-            "providers": {"judge": os.getenv("JEV_MODEL", "jev-latest"), "llm": llm, "asr": registry.selected("asr"),
+            "providers": {"judge": env("JUDGE_MODEL", "JEV_MODEL", *(("LLM_MODEL",) if registry.selected("judge") != "jev" else ()), default="jev-latest"), "llm": llm, "asr": registry.selected("asr"),
                           "tts": registry.selected("tts"), "sound": registry.selected("sound") if SOUND else None,
                           "voiceprint": registry.selected("voiceprint") if EMBEDDER else None}, "speech": registry.speech_style(),
             "harness": None if HUB is None else [{"id": k.id, "harness": k.harness, "cwd": k.cwd, "busy": k.busy,
@@ -474,8 +475,8 @@ async def call(ws: WebSocket):
     profile = Profile.load(path)
     language = start.get("language") or (profile.extra.get("display") or {}).get("language", "en")
     cfg = preset_config(os.getenv("JEV_PRESET", "recommended"), language=language,
-                        turn_question=os.getenv("JEV_TURN_QUESTION") or "engine",
-                        judge_provider=os.getenv("JEV_PROVIDER") or "jev", sound_rule=os.getenv("JEV_SOUND_RULE") or "and")
+                        turn_question=env("JUDGE_TURN_QUESTION", "JEV_TURN_QUESTION", default="engine"),
+                        judge_provider=env("JUDGE_QUESTIONS", "JEV_PROVIDER", default="jev"), sound_rule=os.getenv("JEV_SOUND_RULE") or "and")
     if HUB is not None:
         cfg.sleep_when_idle = True            # it stays beside them all day: quiet means present and silent, never a
         if not (os.getenv("JEV_SLEEP_AFTER_S") or "").strip():   # hang-up, and it steps back soon after the talk stops

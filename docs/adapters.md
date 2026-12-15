@@ -9,7 +9,7 @@ those methods; there is no base class to inherit.
 | recognizer | `connect()`, `send(pcm)`, `segments()` (async iterator of `Segment(text)`), `close()` | ElevenLabs Scribe, Paraformer, any OpenAI-compatible `/audio/transcriptions` endpoint |
 | responder | `lines(messages, max_tokens)` (async iterator of spoken lines) | any OpenAI-compatible endpoint |
 | synthesizer | `audio(text)` (async iterator of encoded bytes) and `media_type` | ElevenLabs, CosyVoice, any OpenAI-compatible `/audio/speech` endpoint |
-| judge | `ask(questions, state) -> {name: {"choice", "probabilities"}}` | Jev; any service with the same protocol through `JEV_URL` / `JEV_MODEL` / `JEV_HEADERS` |
+| judge | `ask(questions, state) -> {name: {"choice", "probabilities"}}` | Jev; any service with the same protocol through `JUDGE_URL` / `JUDGE_MODEL` / `JUDGE_HEADERS` |
 | sound model (optional) | `ready`, `warm()`, `score(pcm) -> p(finished) or None` | SmartTurn v3.2 (`[sound]` extra) |
 | voiceprint (optional) | `ready`, `warm()`, `embed(pcm) -> unit vector or None` | ECAPA-TDNN (`[voiceprint]` extra) |
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 
+from ..env import TTS_KEYS, env
 from .http import client
 
 
@@ -11,7 +12,7 @@ class ElevenLabsTTS:
     def __init__(self, voice_id: str | None = None, model: str | None = None, api_key: str | None = None):
         self.voice = voice_id or os.getenv("TTS_VOICE_ID") or os.getenv("ELEVENLABS_VOICE_ID", "")
         self.model = model or os.getenv("ELEVENLABS_TTS_MODEL", "eleven_v4_turbo")
-        self.key = api_key or os.getenv("TTS_API_KEY") or os.getenv("ELEVENLABS_API_KEY", "")
+        self.key = api_key or env(*TTS_KEYS["elevenlabs"])
         self._http = client("TTS_PROXY")          # kept open: every line would otherwise pay a handshake (http.py)
 
     async def audio(self, text: str):

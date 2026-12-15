@@ -40,15 +40,16 @@ REFERENCES = [
                 "实测结果见 cookbook/stacks.md。"},
 ]
 TEMPLATES = {
-    "global": {"JEV_MODEL": "jev-latest", "JEV_URL": "https://api.typesafe.ai/v1/systemone", "JEV_TURN_QUESTION": "engine", "JEV_PROVIDER": "jev", "LLM_BASE_URL": "https://api.x.ai/v1", "LLM_MODEL": "grok-4.3", "LLM_TEMPERATURE": "0.7",
+    "global": {"JUDGE_MODEL": "jev-latest", "JUDGE_URL": "https://api.typesafe.ai/v1/systemone", "JUDGE_TURN_QUESTION": "engine", "JUDGE_QUESTIONS": "jev", "LLM_BASE_URL": "https://api.x.ai/v1", "LLM_MODEL": "grok-4.3", "LLM_TEMPERATURE": "0.7",
                "ASR_PROVIDER": "elevenlabs", "TTS_PROVIDER": "elevenlabs", "ELEVENLABS_ASR_MODEL": "scribe_v3_live",
                "ELEVENLABS_TTS_MODEL": "eleven_v4_turbo", "JEV_PRESET": "recommended"},
-    "china": {"JEV_MODEL": "decision-model-preview", "JEV_TURN_QUESTION": "last_words", "JEV_PROVIDER": "bailian", "LLM_BASE_URL": "https://dashscope.aliyuncs.com/compatible-mode/v1", "LLM_MODEL": "qwen-plus",
+    "china": {"JUDGE_MODEL": "decision-model-preview", "JUDGE_TURN_QUESTION": "last_words", "JUDGE_QUESTIONS": "bailian", "LLM_BASE_URL": "https://dashscope.aliyuncs.com/compatible-mode/v1", "LLM_MODEL": "qwen-plus",
               "ASR_PROVIDER": "dashscope", "TTS_PROVIDER": "dashscope", "DASHSCOPE_ASR_MODEL": "paraformer-realtime-v2",
               "DASHSCOPE_TTS_MODEL": "cosyvoice-v2", "DASHSCOPE_TTS_VOICE": "longxiaochun_v2", "JEV_PRESET": "recommended"},
 }
 
 from jev_interaction.adapters import registry as R  # noqa: E402
+from jev_interaction.env import ASR_KEYS, RENAMED, env  # noqa: E402
 
 for _r in REFERENCES:
     _r["values"] = TEMPLATES[_r["id"]]
@@ -189,6 +190,7 @@ async def models(base_url: str, key: str | None = None) -> dict:
 
 def write(values: dict[str, str]) -> None:
     """Set each NAME=value in .env (keeping comments and other lines) and in this process's environment."""
+    values = {RENAMED.get(k, k): v for k, v in values.items()}
     unknown = sorted(set(values) - NAMES)
     if unknown:
         raise KeyError(f"unknown settings: {', '.join(unknown)}")
@@ -238,7 +240,7 @@ async def test(node: str, make_recognizer, make_synthesizer) -> dict:
             if R.selected("asr") == "elevenlabs":
                 import httpx  # the realtime socket accepts a bad key at connect time: check the key itself
                 async with httpx.AsyncClient(timeout=15) as http:
-                    r = await http.get("https://api.elevenlabs.io/v1/user", headers={"xi-api-key": os.getenv("TTS_API_KEY", "")})
+                    r = await http.get("https://api.elevenlabs.io/v1/user", headers={"xi-api-key": env(*ASR_KEYS["elevenlabs"])})
                     if r.status_code != 200:
                         raise RuntimeError(f"elevenlabs {r.status_code}: {r.text[:120]}")
             rec = make_recognizer(os.getenv("TEST_LANGUAGE", "en"))

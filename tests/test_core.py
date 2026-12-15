@@ -314,9 +314,9 @@ def test_settings_write_keeps_other_lines_and_rejects_unknown_names(tmp_path, mo
     env = tmp_path / ".env"
     env.write_text("# keys\nJEV_API_KEY=old\nOTHER=1\n")
     monkeypatch.setattr(S, "ENV_FILE", env)
-    S.write({"JEV_API_KEY": "new", "LLM_MODEL": "grok-4.3"})
+    S.write({"JEV_API_KEY": "new", "LLM_MODEL": "grok-4.3"})          # given under its old name, kept under the new one
     text = env.read_text()
-    assert "# keys" in text and "JEV_API_KEY=new" in text and "OTHER=1" in text and "LLM_MODEL=grok-4.3" in text
+    assert "# keys" in text and "JUDGE_API_KEY=new" in text and "OTHER=1" in text and "LLM_MODEL=grok-4.3" in text
     with pytest.raises(KeyError):
         S.write({"PATH": "/tmp"})
 
@@ -342,16 +342,23 @@ def test_the_voice_key_is_tts_api_key_and_the_old_names_still_work(monkeypatch):
 
 def test_provider_registry_drives_factories_health_and_settings(monkeypatch):
     from jev_interaction.adapters import registry as R
-    for k in ("JEV_API_KEY", "LLM_API_KEY", "LLM_BASE_URL", "TTS_API_KEY", "TTS_VOICE_ID", "ELEVENLABS_API_KEY", "ELEVENLABS_VOICE_ID", "DASHSCOPE_API_KEY"):
+    for k in ("JEV_API_KEY", "JUDGE_API_KEY", "JUDGE_URL", "JEV_URL", "ASR_API_KEY", "LLM_API_KEY", "LLM_BASE_URL", "TTS_API_KEY", "TTS_VOICE_ID", "ELEVENLABS_API_KEY", "ELEVENLABS_VOICE_ID", "DASHSCOPE_API_KEY"):
         monkeypatch.delenv(k, raising=False)
     for k in ("ASR_PROVIDER", "TTS_PROVIDER", "LLM_MODEL"):
         monkeypatch.delenv(k, raising=False)
-    assert R.missing_settings() == ["JEV_API_KEY", "LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "ASR_PROVIDER", "TTS_PROVIDER"]
+    assert R.missing_settings() == ["JUDGE_API_KEY", "LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "ASR_PROVIDER", "TTS_PROVIDER"]
     monkeypatch.setenv("ASR_PROVIDER", "dashscope")                    # speech is never chosen for the user
     monkeypatch.setenv("TTS_PROVIDER", "elevenlabs")
     monkeypatch.setenv("LLM_MODEL", "llama3")
-    assert R.missing_settings() == ["JEV_API_KEY", "LLM_BASE_URL", "LLM_API_KEY", "DASHSCOPE_API_KEY", "TTS_API_KEY",
+    assert R.missing_settings() == ["JUDGE_API_KEY", "LLM_BASE_URL", "LLM_API_KEY", "ASR_API_KEY", "TTS_API_KEY",
                                     "TTS_VOICE_ID"]
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "sk-dash")                 # a provider's own older name still answers its node
+    assert "ASR_API_KEY" not in R.missing_settings() and "TTS_API_KEY" in R.missing_settings()
+    monkeypatch.setenv("JEV_API_KEY", "k")                             # ... and so does the judge's
+    assert "JUDGE_API_KEY" not in R.missing_settings()
+    monkeypatch.delenv("JEV_API_KEY")
+    monkeypatch.setenv("JUDGE_URL", "http://192.168.1.20:8000/v1/systemone")   # a judge on your own network asks for none
+    assert "JUDGE_API_KEY" not in R.missing_settings()
     monkeypatch.setenv("LLM_BASE_URL", "http://localhost:11434/v1")      # a local model needs no key
     assert "LLM_API_KEY" not in R.missing_settings()
     R.register("asr", "toy", lambda language="en", **_: ("toy-asr", language), [R.Setting("TOY_KEY", "Toy key", secret=True, required=True)])
@@ -362,6 +369,31 @@ def test_provider_registry_drives_factories_health_and_settings(monkeypatch):
     toy = next(p for p in asr["providers"] if p["name"] == "toy")
     assert asr["selected"] == "toy" and toy["missing"] == ["TOY_KEY"] and not asr["ready"]
     R._PROVIDERS.pop(("asr", "toy"))
+
+
+def test_each_speech_node_reads_its_own_key(monkeypatch):
+    from jev_interaction.adapters.elevenlabs_tts import ElevenLabsTTS
+    from jev_interaction.adapters.openai_speech import OpenAICompatTTS
+    from jev_interaction.adapters.scribe import ScribeRealtime
+    for k in ("ASR_API_KEY", "TTS_API_KEY", "ELEVENLABS_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("TTS_VOICE_ID", "v")
+    monkeypatch.setenv("TTS_API_KEY", "sk_voice")                       # one ElevenLabs key given as before: both read it
+    assert ScribeRealtime().key == "sk_voice" and ElevenLabsTTS().key == "sk_voice"
+    monkeypatch.setenv("ASR_API_KEY", "sk_ears")                        # ElevenLabs hears, another service speaks:
+    monkeypatch.setenv("TTS_BASE_URL", "http://localhost:8880/v1")      # neither is sent the other's key
+    monkeypatch.setenv("TTS_MODEL", "kokoro")
+    assert ScribeRealtime().key == "sk_ears" and OpenAICompatTTS().key == "sk_voice"
+
+
+def test_a_local_address_is_one_on_this_machine_or_network():
+    from jev_interaction.env import env, is_local
+    for url in ("http://localhost:11434/v1", "http://127.0.0.1:8000", "http://[::1]:8000/v1", "http://192.168.1.20:8000/v1",
+                "http://10.0.0.3/v1", "http://host.docker.internal:11434/v1", "http://ollama:11434/v1", "http://gpu-box.local/v1"):
+        assert is_local(url), url
+    for url in ("", "https://api.x.ai/v1", "https://dashscope.aliyuncs.com/compatible-mode/v1", "https://8.8.8.8/v1"):
+        assert not is_local(url), url
+    assert env("NOT_SET_ANYWHERE", default="d") == "d"
 
 
 def test_no_speech_provider_is_chosen_for_the_user(monkeypatch):

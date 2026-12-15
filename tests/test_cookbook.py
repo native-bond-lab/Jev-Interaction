@@ -16,7 +16,7 @@ def test_recommended_stacks_match_the_setup_page():
     text = (BOOK / "stacks.md").read_text(encoding="utf-8")
     for values in S.TEMPLATES.values():
         for k, v in values.items():
-            if k not in ("JEV_MODEL", "JEV_PRESET"):
+            if k not in ("JUDGE_MODEL", "JEV_PRESET"):
                 assert re.search(rf"^{k}={re.escape(v)}\b", text, re.M), (k, v)
     for k in set(re.findall(r"^([A-Z][A-Z0-9_]+)=", text, re.M)):
         assert k in S.NAMES or k.startswith(("MAX_", "TTS_VOICES", "HTTPS_PROXY", "JEV_RECORD", "LLM_EXTRA")), k

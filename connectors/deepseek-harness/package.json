@@ -1,6 +1,6 @@
 {
   "name": "dsh-jev-interaction",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Talk to DeepSeek Harness out loud: /interaction brings up a full-duplex voice companion for the session, talking on the harness's own fast model.",
   "type": "module",
   "main": "index.js",
@@ -25,7 +25,7 @@
     "full-duplex"
   ],
   "engines": {
-    "dsh": ">=0.2.2-rc.5 <0.3.0"
+    "dsh": ">=0.2.2-rc.5 <0.4.0-0"
   },
   "dsh": {
     "bundle": {

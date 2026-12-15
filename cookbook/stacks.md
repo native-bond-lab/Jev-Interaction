@@ -17,17 +17,18 @@ provider's own default.
 Proven at scale in our product.
 
 ```bash
-JEV_API_KEY=...
-JEV_URL=https://api.typesafe.ai/v1/systemone      # the default, as is the next line
-JEV_TURN_QUESTION=engine
-JEV_PROVIDER=jev
+JUDGE_API_KEY=...
+JUDGE_URL=https://api.typesafe.ai/v1/systemone      # the default, as is the next line
+JUDGE_TURN_QUESTION=engine
+JUDGE_QUESTIONS=jev
 LLM_BASE_URL=https://api.x.ai/v1
 LLM_API_KEY=...
 LLM_MODEL=grok-4.3
 LLM_TEMPERATURE=0.7
 ASR_PROVIDER=elevenlabs
 TTS_PROVIDER=elevenlabs
-TTS_API_KEY=...             # the ElevenLabs key: the voice, and recognition too
+ASR_API_KEY=...             # the ElevenLabs key, for recognition
+TTS_API_KEY=...             # and the same key for the voice
 TTS_VOICE_ID=...
 ELEVENLABS_ASR_MODEL=scribe_v3_live
 ELEVENLABS_TTS_MODEL=eleven_v4_turbo
@@ -48,17 +49,18 @@ One Alibaba Cloud Bailian key for all four nodes: its decision model as the judg
 The same, as a whole file to copy to `.env`: [`deploy/mainland-china.env`](../deploy/mainland-china.env).
 
 ```bash
-JEV_API_KEY=...            # the Bailian key
-JEV_URL=https://<your-workspace-id>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone
-JEV_MODEL=decision-model-preview
-JEV_TURN_QUESTION=last_words
-JEV_PROVIDER=bailian
+JUDGE_API_KEY=...            # the Bailian key
+JUDGE_URL=https://<your-workspace-id>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone
+JUDGE_MODEL=decision-model-preview
+JUDGE_TURN_QUESTION=last_words
+JUDGE_QUESTIONS=bailian
 LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 LLM_API_KEY=...            # the same key
 LLM_MODEL=qwen-plus
 ASR_PROVIDER=dashscope
 TTS_PROVIDER=dashscope
-DASHSCOPE_API_KEY=...
+ASR_API_KEY=...             # the Bailian (DashScope) key, for recognition
+TTS_API_KEY=...             # and the same key for the voice
 DASHSCOPE_ASR_MODEL=paraformer-realtime-v2
 DASHSCOPE_TTS_MODEL=cosyvoice-v2
 DASHSCOPE_TTS_VOICE=longxiaochun_v2
@@ -71,28 +73,28 @@ CosyVoice does not perform audio tags, so the model writes plain words. Give eac
 
 `api.typesafe.ai` does not serve requests from mainland networks (HTTP 451 when we measured, November 2026), so a
 mainland deployment needs another judge. Several services now speak the same protocol (a state, typed questions, a
-probability per choice back); `JEV_URL`, `JEV_MODEL` and `JEV_HEADERS` point the engine at one.
+probability per choice back); `JUDGE_URL`, `JUDGE_MODEL` and `JUDGE_HEADERS` point the engine at one.
 
 - **Bailian `decision-model-preview`** is the one we recommend there. The endpoint is your workspace's own address: the
   `llm-…` host shown as *API Host* when you create a key, with `/compatible-mode/v1/systemone` after it, and the key
   must belong to that workspace. It is a preview: free when we measured, and it rate-limited us above two requests at
   once.
-- It needs **`JEV_PROVIDER=bailian`**: its own wording of the questions (`jev_interaction/judge/bailian.py`). With the
+- It needs **`JUDGE_QUESTIONS=bailian`**: its own wording of the questions (`jev_interaction/judge/bailian.py`). With the
   engine's own wording of "have they finished" its answers sit on one side whatever the user said (nearly every
   Chinese pause read as finished), and it misreads a question said over the agent's line as a reaction. The Bailian
   set sends the state as an object with the words a question is about in a field of their own, points each question
   at its field, asks it twice with the options in both orders (this model leans to whichever option is listed first),
   and splits a question that needs the whole call read into small ones. It covers the end of a turn
-  (`JEV_TURN_QUESTION=last_words` alone does only that much), both talking, a silence and "something is due" while
+  (`JUDGE_TURN_QUESTION=last_words` alone does only that much), both talking, a silence and "something is due" while
   listening; the other decisions go out as the engine words them. It also takes the turn at a higher line on this
   model's p(finished) (below). Leave Jev on the engine's questions.
 - **Volcengine Ark System One (beta)** reads the engine's wording as it is and judges close to Jev, but answers
   several times slower:
 
   ```bash
-  JEV_URL=https://ark.cn-beijing.volces.com/api/v1/systemone
-  JEV_MODEL=doubao-seed-2-1-lite-260915
-  JEV_HEADERS={"ark-beta-systemone-api": "true"}
+  JUDGE_URL=https://ark.cn-beijing.volces.com/api/v1/systemone
+  JUDGE_MODEL=doubao-seed-2-1-lite-260915
+  JUDGE_HEADERS={"ark-beta-systemone-api": "true"}
   ```
 
 What we measured, from a mainland network (Jev through a route outside it), with `python tools/judge_bench.py`: 160
@@ -110,7 +112,7 @@ p(finished) orders the pauses whatever the threshold.
 
 Which side of 0.5 is not the whole of it. A judge whose numbers sit nearer the middle answers into unfinished
 sentences even when it ranks them well: on a sentence cut off mid-thought the Bailian model says about 0.35 where Jev
-says about 0.1. With `JEV_PROVIDER=bailian` the turn is therefore taken at p(finished) 0.725 instead of 0.5
+says about 0.1. With `JUDGE_QUESTIONS=bailian` the turn is therefore taken at p(finished) 0.725 instead of 0.5
 (`Config.finished_min`). Nothing is drawn: the line is a threshold, kept with every other line in `Config`, and the
 same pause goes the same way. (0.2.x drew against p(finished), and a stretch of Bailian's number before the draw was
 tried first, 0.6 → 0 and 0.85 → 1; 0.725 is where the stretched number crossed one half.) What that stretch measured
@@ -123,7 +125,7 @@ before the draw, on 80 pauses kept apart from the fitting (`python tools/judge_b
 | Bailian, stretched | 89% | 13% |
 
 On 0.3.0, the same 80 held-out pauses asked the way the engine asks now (measured 2026-11-20 from a mainland network,
-`JEV_PROVIDER=bailian python tools/judge_bench.py --held-out`): right 90% (zh 90%, en 90%), ranking 0.96, p(finished)
+`JUDGE_QUESTIONS=bailian python tools/judge_bench.py --held-out`): right 90% (zh 90%, en 90%), ranking 0.96, p(finished)
 0.87 on average when finished and 0.35 when cut off. At the line (0.725) the agent answers 90% of the finished
 sentences and speaks into 15% of the unfinished ones. With a sound model the words' own line is `words_min` (0.8, set
 on Jev): there it answers 85% and speaks into 10% (en 5%, zh 15%), before the sound has its say. One request: median
@@ -137,7 +139,7 @@ The other decisions, with `python tools/judge_bench.py --decisions`: written mom
 sent as the engine sends it and scored on the action the engine would take. The Bailian set was worded on 148 moments
 (`tools/judge_cases.py`) and checked on 108 others kept apart from the wording (`tools/judge_cases_heldout.py`,
 `--held-out`); the held-out column is the one to trust. "Engine questions" is the engine's 0.2 wording with
-`JEV_TURN_QUESTION=last_words`; "0.2" and "0.3.0" are `JEV_PROVIDER=bailian` on each release's questions (0.3.0 asks the
+`JUDGE_TURN_QUESTION=last_words`; "0.2" and "0.3.0" are `JUDGE_QUESTIONS=bailian` on each release's questions (0.3.0 asks the
 pace, cutting in and a silence as small facts for every judge); "now" adds the Bailian wording of the pace and its own
 line for cutting in (below). Measured 2026-11-20 from a mainland network.
 
@@ -166,7 +168,7 @@ Read with these in mind:
 - **On 0.3.0's questions** a silence got better on the Bailian model (85% → 95%: the four facts about a quiet grew out
   of its own set), and both talking and listening held.
 - **Which pace.** Asked Jev's way ("is this going on?", one pace at a time) it said yes to most paces on plain chat
-  and left the normal pace on questions like "is it expensive?" (normal 2 of 6 held out). `JEV_PROVIDER=bailian` now
+  and left the normal pace on questions like "is it expensive?" (normal 2 of 6 held out). `JUDGE_QUESTIONS=bailian` now
   puts each pace as a choice between it and the plain pace, pointed at `user_latest_words`, and what a pace's
   description says it is not ("not a question that a sentence or two answers") goes with the plain option
   (`judge/bailian.py`, `pace_facts`): tuning set 21 → 30 of 32, held out 75% → 92% (normal 6 of 6). What it still

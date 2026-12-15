@@ -1,4 +1,4 @@
-"""The questions for Alibaba Cloud Bailian's decision model (Config.judge_provider = "bailian", JEV_PROVIDER=bailian).
+"""The questions for Alibaba Cloud Bailian's decision model (Config.judge_provider = "bailian", JUDGE_QUESTIONS=bailian).
 
 Jev reads the engine's own questions (judge/questions.py) well and keeps them. Bailian's `decision-model-preview`
 speaks the same protocol but reads them differently, so for it some decisions are put another way. Everything here

@@ -280,7 +280,7 @@ If Jev-Interaction helps your research, please cite it. GitHub's **Cite this rep
   author  = {Yang, Hengjie and Wu, Zipeng},
   title   = {Jev-Interaction: full-duplex voice turn-taking as plain-language decisions},
   year    = {2026},
-  version = {0.5.0},
+  version = {0.5.1},
   url     = {https://github.com/native-bond-lab/Jev-Interaction},
   license = {Apache-2.0}
 }
@@ -300,7 +300,7 @@ Jev judges every moment. Every benchmark number in [docs/benchmarks.md](docs/ben
 
 **This repository: 0.3, alpha.** The decision layer is the tested part. The browser client is a
 minimal stand-in; bring your own VAD, recognizer, language model and voice through the protocols in
-[Swappable pieces](#swappable-pieces). Jev is a hosted API (`JEV_API_KEY`).
+[Swappable pieces](#swappable-pieces). Jev is a hosted API (`JUDGE_API_KEY`).
 
 | | |
 |---|---|

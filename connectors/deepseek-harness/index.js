@@ -169,7 +169,7 @@ export function apply(ctx) {
       ws.onopen = () => {
         s.ws = ws
         tell({ type: 'hello', harness: HARNESS, session_id: String(s.agent?.session?.id || ''),
-          cwd: s.agent?.session?.meta?.cwd || process.cwd(), steer: 'now', acks: true, talks: true })
+          cwd: s.agent?.session?.header?.cwd || process.cwd(), steer: 'now', acks: true, talks: true })
         resolve('')
       }
       ws.onerror = () => resolve('the call server could not be reached')

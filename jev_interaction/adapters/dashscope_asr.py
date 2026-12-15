@@ -15,6 +15,7 @@ import uuid
 
 import websockets
 
+from ..env import ASR_KEYS, env
 from .base import Segment
 
 DASHSCOPE_WS = os.getenv("DASHSCOPE_WS_URL", "wss://dashscope.aliyuncs.com/api-ws/v1/inference")
@@ -56,7 +57,7 @@ class ParaformerRealtime:
         self.model = model or os.getenv("DASHSCOPE_ASR_MODEL", "paraformer-realtime-v2")
         self.languages = ["zh", "en"] if language in ("zh", "", None) else [language, "en"]
         self.silence_ms = silence_ms
-        self.key = api_key or os.getenv("DASHSCOPE_API_KEY", "")
+        self.key = api_key or env(*ASR_KEYS["dashscope"])
         self.sr = sample_rate
         self.task_id = uuid.uuid4().hex
         self.ws = None

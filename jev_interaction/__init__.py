@@ -15,4 +15,4 @@ from .tasks import Executor, FunctionExecutor, Task
 __all__ = ["Session", "Profile", "Config", "Pace", "preset", "PRESETS", "JevClient", "Recorder",
            "Decision", "DECISIONS", "register", "Policy", "SamplePolicy", "ThresholdPolicy", "ArgmaxPolicy",
            "Task", "Executor", "FunctionExecutor"]
-__version__ = "0.5.0"
+__version__ = "0.5.1"

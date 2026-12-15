@@ -395,7 +395,7 @@
     $('setupRefToggle').textContent = t('ref');
     const menu = $('setupRefMenu'); menu.textContent = '';
     data.references.forEach((ref) => {
-      const bits = Object.entries(ref.values).filter(([k]) => /_MODEL$/.test(k) && k !== 'JEV_MODEL').map(([, v]) => v);
+      const bits = Object.entries(ref.values).filter(([k]) => /_MODEL$/.test(k) && k !== 'JUDGE_MODEL').map(([, v]) => v);
       menu.appendChild(h('button', { type: 'button', class: 'ref-item', title: loc(ref, 'note'), onclick: () => copyReference(ref) },
         h('b', { text: loc(ref, 'title') }), h('span', { text: bits.join(' · ') })));
     });

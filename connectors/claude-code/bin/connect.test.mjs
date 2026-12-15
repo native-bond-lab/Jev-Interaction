@@ -4,7 +4,12 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
-import { commandPlan } from './connect.mjs'
+import { commandPlan, filled } from './connect.mjs'
+
+test('a plugin option left empty does not hide the same setting in .env', () => {
+  assert.deepEqual(filled({ ASR_API_KEY: '', TTS_API_KEY: '${user_config.tts_api_key}', JUDGE_API_KEY: 'k', PATH: '/bin' }),
+    { JUDGE_API_KEY: 'k', PATH: '/bin' })
+})
 
 test('a configured Python venv starts the Claude connector without requiring its CLI shim on PATH', () => {
   const cwd = 'C:\\Users\\A\\project'

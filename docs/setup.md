@@ -13,16 +13,16 @@ how to write for the voice you pick: voices that perform audio tags (ElevenLabs 
 
 | | recommended (global), proven at scale in our product | recommended (mainland China) |
 |---|---|---|
-| judge | Jev | Bailian `decision-model-preview`, the same protocol (`JEV_PROVIDER=bailian`; what we measured: [cookbook](../cookbook/stacks.md#the-judge-on-the-mainland)) |
+| judge | Jev | Bailian `decision-model-preview`, the same protocol (`JUDGE_QUESTIONS=bailian`; what we measured: [cookbook](../cookbook/stacks.md#the-judge-on-the-mainland)) |
 | language model | grok-4.3, reasoning off, temperature 0.7 | qwen-plus via DashScope |
 | recognition | ElevenLabs Scribe v3 Live | Paraformer realtime v2 |
 | voice | ElevenLabs eleven_v4_turbo (audio tags) | CosyVoice v2, per-persona voices (plain words) |
-| keys | Jev, the language model (xAI), TTS (ElevenLabs; `TTS_API_KEY`) | one Bailian (DashScope) key |
-| ready-made file | the bottom of `.env.example` | [`deploy/mainland-china.env`](../deploy/mainland-china.env): copy to `.env`, fill in two values |
+| keys | Jev, the language model (xAI), recognition and the voice (ElevenLabs; `ASR_API_KEY`, `TTS_API_KEY`) | one Bailian (DashScope) key |
+| ready-made file | the bottom of `.env.example` | [`deploy/mainland-china.env`](../deploy/mainland-china.env): copy to `.env`, fill in the key and your workspace's address |
 
 **Pick the column you are in, whole.** From mainland China, use services that answer there for all four nodes; from
 elsewhere, the global ones. We do not recommend reaching an overseas service through a proxy or VPN: every decision
-is a round trip of tens of milliseconds, and a detour makes the call slow and unsteady. (`JEV_PROXY` exists for a
+is a round trip of tens of milliseconds, and a detour makes the call slow and unsteady. (`JUDGE_PROXY` exists for a
 judge that cannot be reached directly; it is a way to try things, not a setup.)
 
 **Presets.** `JEV_PRESET=recommended` (default) is the timing our product runs on today; `tested` adds the knobs

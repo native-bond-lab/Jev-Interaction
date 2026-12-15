@@ -4,7 +4,7 @@ A client made for each request pays a TCP and TLS handshake every time: about 0.
 through a proxy, on every line the agent says. Kept open, a request is only the request. The connection is held well
 past httpx's own 5 s, so the first words after a pause in the talk do not pay for it again either.
 
-Where a provider is reached from is the deployment's to say, per provider (`JEV_PROXY`, `LLM_PROXY`, `TTS_PROXY`):
+Where a provider is reached from is the deployment's to say, per provider (`JUDGE_PROXY`, `LLM_PROXY`, `TTS_PROXY`):
 
     (not set)    the provider's own default: the system's proxy settings, or direct for the judge
     direct       never through a proxy, whatever the system says

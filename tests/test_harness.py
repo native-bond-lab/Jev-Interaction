@@ -1000,7 +1000,7 @@ const ctx = {                                   // what the plugin asks of the h
   llm: { stream: async function* () { yield { type: 'text-delta', text: 'Hi.' }; yield { type: 'finish', reason: { kind: 'stop' } } } },
 }
 apply(ctx)
-const agent = { followup: (m) => prompts.push(m), steer() {}, cancel() {}, session: { id: 's1', meta: { cwd: process.cwd() } } }
+const agent = { followup: (m) => prompts.push(m), steer() {}, cancel() {}, session: { id: 's1', header: { cwd: process.cwd() } } }
 const run = async (rawInput) => (await cmds.interaction.handler({ rawInput, agent })).text
 const out = { command: cmds.interaction.name, recorded: cmds.interaction.recordInput }
 out.first = await run('')

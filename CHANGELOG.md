@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.5.1 — 2026-12-15 (alpha)
+
+Settings named for the role they play, keys asked for the plugin's own way, and models on your own machine.
+
+- **One naming rule: `NODE_FIELD`.** The four nodes are `JUDGE_`, `LLM_`, `ASR_`, `TTS_`; each key is the node's
+  (`JUDGE_API_KEY`, `LLM_API_KEY`, `ASR_API_KEY`, `TTS_API_KEY`), whoever the provider is. The judge's settings are
+  `JUDGE_API_KEY`, `JUDGE_MODEL`, `JUDGE_URL`, `JUDGE_HEADERS`, `JUDGE_PROXY`, `JUDGE_TURN_QUESTION`, and
+  `JUDGE_QUESTIONS` (was `JEV_PROVIDER`, which read like the choice of adapter, `JUDGE_PROVIDER`). **Every old name
+  still works** (`JEV_API_KEY`, `JEV_MODEL`, `JEV_URL`, ..., `DASHSCOPE_API_KEY`, `DOUBAO_API_KEY`,
+  `ELEVENLABS_API_KEY`): read after the new one, and kept under the new one when given through the setup page or a
+  plugin. `JEV_` now names only the engine's own switches.
+- **Fixed: recognition and the voice from two providers.** ElevenLabs recognition read `TTS_API_KEY`, the name an
+  OpenAI-compatible voice reads too, so the two could not be combined and one provider's key could be sent to the
+  other. Recognition reads `ASR_API_KEY` first now (then, as before, `TTS_API_KEY`).
+- **Models on your own machine need no key.** A node whose address is on this machine or network (`localhost`, a
+  private address, `host.docker.internal`, `*.local`, a bare host name) is not asked for one: the language model, and
+  now the judge as well (`JUDGE_URL` for a Jev-protocol server, or `JUDGE_PROVIDER=openai-compatible` for a chat
+  model, which falls back to the `LLM_` endpoint). `.env.example` ends with an all-local example.
+- **Claude Code asks for the keys itself.** The plugin declares its three keys as plugin options: Claude Code keeps
+  them in the system keychain and they are changed with `/plugin configure interaction@jev-interaction`. The file
+  `~/.jev-interaction/.env` still works and is what an empty option falls back to.
+- **DeepSeek Harness 0.3.** The plugin's declared range now takes dsh 0.3.x (it stopped at `<0.3.0`, which would have
+  refused 0.3.0 final), and the session's own folder is read from where the harness keeps it.
+
 ## 0.5.0 — 2026-12-14 (alpha)
 
 The voice of a coding agent, as plugins for Claude Code and DeepSeek Harness, and a companion that can stay
