@@ -1,6 +1,6 @@
 name: release
 
-# A tag v* builds the wheel and sdist, checks the installed wheel, and publishes to PyPI by trusted publishing (no
+# A tag v* builds the wheel and sdist, checks the installed wheel, publishes to PyPI by trusted publishing (no
 # token in the repository). One-time setup on PyPI: add a trusted publisher for project jev-interaction, owner
 # native-bond-lab, repository Jev-Interaction, workflow release.yml, environment pypi.
 on:
@@ -45,3 +45,21 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  # The release on GitHub, with that version's section of CHANGELOG.md as its notes.
+  notes:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: this version's section of the changelog
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '/^## /{on = index($0, "## " v) == 1; next} on' CHANGELOG.md > notes.md
+          test -s notes.md || echo "See CHANGELOG.md." > notes.md
+          printf '\nInstall: `pipx install "jev-interaction[server,local]==%s"` · [PyPI](https://pypi.org/project/jev-interaction/%s/)\n' "$version" "$version" >> notes.md
+      - run: gh release create "$GITHUB_REF_NAME" --title "Jev-Interaction ${GITHUB_REF_NAME#v}" --notes-file notes.md --latest
+        env:
+          GH_TOKEN: ${{ github.token }}

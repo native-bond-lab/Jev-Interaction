@@ -17,10 +17,10 @@ The tests use a fake judge and fake adapters, so they need no API keys. A real c
 
 | branch | what it is | who writes to it |
 |---|---|---|
-| `dev` | where work lands: the default branch, and the base of every pull request | pull requests |
-| `main` | what is released: the package on PyPI and the demo are built from it | a pull request from `dev`, when a release is ready |
+| `dev` | where work lands: the base of every pull request | pull requests |
+| `main` | what is released, and the default branch: what a visitor sees, what the plugins install from, what the package on PyPI and the demo are built from | a pull request from `dev`, when a release is ready |
 
-Start from `dev` (`git switch -c my-change origin/dev`) and open the pull request against `dev`. A pull request against
+Start from `dev` (`git switch -c my-change origin/dev`) and open the pull request against `dev` (GitHub offers `main` first: change the base). A pull request against
 `main` from any other branch is turned back by a check. A branch is deleted once it is merged.
 
 ## Kinds of change
