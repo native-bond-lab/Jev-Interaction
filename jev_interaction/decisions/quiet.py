@@ -29,6 +29,13 @@ import os
 
 from ..judge import bailian as B
 from ..judge.client import probs as P
+from ..vision import (
+    VisionResult,
+    camera_invitation_question,
+    idle_choice_question,
+    prompt_text,
+    visual_floor_question,
+)
 from .base import Decision
 
 LINES = {"go_on": "lead", "check": "check", "hang_up": "hangup"}     # choice -> the kind of line the agent says
@@ -82,17 +89,64 @@ class Quiet(Decision):
             quiet_s = now - s.idle_since
             if quiet_s >= s.quiet_marks[0]:
                 s.quiet_marks.pop(0)
+                if s.camera_live and now < s._vision_space_until:
+                    return False
                 s._spawn(self.ask(s, quiet_s=quiet_s))
         return False
 
+    async def ask(self, s, **ctx):
+        if (
+            s.camera_live
+            and not ctx.get("camera_opened")
+            and not ctx.get("visual_turn")
+            and ctx.get("quiet_s", 0.0) >= s.cfg.check_min_quiet_s
+            and "visible" not in ctx
+        ):
+            ctx["visible"] = await s._check_presence()
+        await super().ask(s, **ctx)
+
     def questions(self, s, ctx):
-        return facts()
+        qs = facts()
+        if ctx.get("camera_opened"):
+            qs["invitation"] = camera_invitation_question()
+        if ctx.get("visual_turn"):
+            qs.pop("turn", None)
+            qs.pop("turn__r", None)
+            qs["turn"] = visual_floor_question()
+        if (
+            s.can_amuse(ctx.get("quiet_s", 0.0))
+            and not ctx.get("visual_turn")
+            and not ctx.get("camera_opened")
+        ):
+            ctx["idle_offered"] = True
+            qs["idle"] = idle_choice_question()
+        return qs
 
     def state(self, s, ctx):
         """The same account as every state, with what the questions point at in fields of their own."""
         text, m = super().state(s, ctx), ctx["now"]
+        if ctx.get("visible"):
+            text += "\n" + prompt_text("present").partition(".")[0] + "."
         said = B.earlier_user_lines(s.ledger, s.cfg.judge_turns)
-        return B.quiet_state(text, m.agent_line, said[-1] if said else "", m.quiet_s, m.spoke_into_quiet, s.pace)
+        st = B.quiet_state(text, m.agent_line, said[-1] if said else "", m.quiet_s, m.spoke_into_quiet, s.pace)
+        if s.camera_live:
+            recent = s.camera_timeline.recent(s.ledger.clock(), s.ledger.turns)
+            if recent:
+                st["recent_camera"] = recent
+            if ctx.get("camera_opened"):
+                st["camera_opened"] = "present" if ctx.get("visible") else "unknown"
+            if ctx.get("visual_turn") and s._vision_result is not None:
+                res = s._vision_result
+                st["visual_response"] = {
+                    "camera": res.status,
+                    "observation": res.observation,
+                    "use": res.use,
+                    "strategy": res.strategy,
+                }
+        action = s.action_snapshot()
+        if action is not None:
+            st["character_action"] = action
+        return st
 
     def allowed(self, s, ctx):
         if s.safe_hold:                        # the safe word: nothing is said until they speak again
@@ -117,11 +171,69 @@ class Quiet(Decision):
 
     async def apply(self, s, answers, ctx):
         quiet_s = ctx["quiet_s"]
-        ps = probs(B.merge(answers), long=quiet_s >= s.cfg.check_min_quiet_s, may_hang_up="hang_up" in self.allowed(s, ctx))
+        merged = B.merge(answers)
+        busy_p = P(merged, "busy").get("busy", 0.0)
+        bye_p = P(merged, "bye").get("goodbye", 0.0)
+
+        if ctx.get("camera_opened"):
+            welcome_p = P(merged, "invitation").get("welcome", 0.0)
+            welcome = welcome_p >= 0.55 and busy_p < 0.5 and bye_p < 0.5
+            await s.send(
+                type="decision",
+                what="vision",
+                action="welcome" if welcome else "wait",
+                probs=P(merged, "invitation"),
+            )
+            if welcome:
+                s._vision_open_until = 0.0
+                await s.respond(
+                    "lead",
+                    quiet_s=quiet_s,
+                    vision_override=VisionResult(
+                        status="present" if ctx.get("visible") else "unknown",
+                        use="opened",
+                    ),
+                )
+            return
+
+        if ctx.get("idle_offered") and "idle" in merged and bye_p < 0.5:
+            idle_probs = P(merged, "idle")
+            if idle_probs.get("space", 0.0) >= 0.55:
+                s._vision_space_until = max(s._vision_space_until, s._now() + 20.0)
+                await s.send(type="decision", what="idle_action", action="space", probs=idle_probs)
+                return
+            if idle_probs.get("whistle", 0.0) >= 0.65 and busy_p < 0.5:
+                if await s.start_character_action("whistle"):
+                    s._idle_action_tried = True
+                    s._vision_space_until = max(s._vision_space_until, s._now() + 12.0)
+                    await s.send(type="decision", what="idle_action", action="whistle", probs=idle_probs)
+                    return
+
+        if ctx.get("visible") or ctx.get("visual_turn"):
+            # A visible or gesturing caller is not an unanswered absence; explicit goodbyes still stand.
+            merged = {**merged, "gone": {}}
+
+        if ctx.get("visual_turn"):
+            # A proactive visual turn respects floor ownership: wait unless Jev grants ours and no quiet/busy block.
+            theirs = P(merged, "turn").get("theirs", 0.0)
+            ours = P(merged, "turn").get("ours", 0.0)
+            go = ours > theirs and busy_p < 0.5 and bye_p < 0.5 and "go_on" in self.allowed(s, {**ctx, "quiet_s": max(quiet_s, s.params().lead_after_s)})
+            await s.send(
+                type="decision",
+                what="vision",
+                action="speak" if go else "wait",
+                probs=P(merged, "turn"),
+            )
+            if go:
+                s.spoke_into_quiet += 1
+                await s.respond("lead", quiet_s=quiet_s)
+            return
+
+        ps = probs(merged, long=quiet_s >= s.cfg.check_min_quiet_s, may_hang_up="hang_up" in self.allowed(s, ctx))
         choice = self.choose(s, {"quiet": {"probabilities": ps}}, "quiet", ctx)
         await s.send(type="decision", what="quiet", action=choice, quiet_s=round(quiet_s, 1), probs=ps)
         if s.cfg.sleep_when_idle:
-            busy = P(B.merge(answers), "busy")
+            busy = P(merged, "busy")
             if choice == "hang_up" or busy.get("busy", 0.0) > busy.get("not_busy", 1.0):
                 await s.sleep("quiet")         # goodbyes, or they said they are off to something: it steps back at
                 return                         # once, with no more words, and is there when they next speak

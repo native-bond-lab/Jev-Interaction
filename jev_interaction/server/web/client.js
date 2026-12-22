@@ -23,6 +23,8 @@
       d_overrule: 'take the floor back', d_jump_in: 'jump in', d_aside: 'quick aside', d_go_on: 'fill the silence', d_quiet_wait: 'let it be quiet',
       d_check: 'check in', d_hang_up: 'hang up', d_not_for_me: 'not said to me', d_hold: 'hold', d_pace: 'pace', d_listen: 'listening sound',
       k_end_of_turn: 'end of turn', k_floor: 'floor', k_quiet: 'silence', k_not_for_me: 'addressee', k_pace: 'pace', k_listen: 'listening', k_hold: 'overlap',
+      k_vision: 'vision', k_idle_action: 'action',
+      camera_on: 'Turn camera on', camera_off: 'Turn camera off', err_cam_denied: 'Camera permission was declined. Voice call continues.', err_cam: 'Could not open the camera.',
       p_normal: 'normal', p_patient: 'patient', p_narrate: 'narrate', p_eager: 'eager',
       o_finished: 'finished', o_continuing: 'still talking', o_wait: 'wait', o_normal: 'normal', o_patient: 'patient', o_narrate: 'narrate', o_eager: 'eager',
       l_due: 'asked for', l_fits: 'in passing',
@@ -55,6 +57,8 @@
       d_overrule: '拿回话轮', d_jump_in: '抢着接话', d_aside: '插一句', d_go_on: '打破沉默', d_quiet_wait: '保持安静',
       d_check: '问一声', d_hang_up: '挂断', d_not_for_me: '不是对我说的', d_hold: '先停一下', d_pace: '节奏', d_listen: '附和',
       k_end_of_turn: '话轮结束', k_floor: '话轮归属', k_quiet: '沉默', k_not_for_me: '说话对象', k_pace: '节奏', k_listen: '倾听', k_hold: '重叠',
+      k_vision: '视觉', k_idle_action: '小动作',
+      camera_on: '打开摄像头', camera_off: '关闭摄像头', err_cam_denied: '未授予摄像头权限，语音通话正常继续。', err_cam: '无法打开摄像头。',
       p_normal: '正常', p_patient: '耐心', p_narrate: '讲述', p_eager: '积极',
       o_finished: '说完了', o_continuing: '还在说', o_wait: '等', o_normal: '正常', o_patient: '耐心', o_narrate: '讲述', o_eager: '积极',
       l_due: '对方在等的', l_fits: '顺口一声',
@@ -97,6 +101,7 @@
   const island = new window.JevIsland($('island'));
   let ws = null, ctx = null, proc = null, stream = null, analyser = null, analyserBuf = null;
   let queue = [], current = null, listening = null, incoming = null, voices = [];
+  let activeAction = null, cameraAvailable = false, cameraLive = false;
   let phase = 'idle', connecting = false, callStart = 0, pace = null;
   let waiting = null;                                          // in line for a free call: {ahead, wait_s}, as the server last said
   let micLevel = 0, lastPartialAt = 0, thinkingUntil = 0, yieldedUntil = 0, endedUntil = 0, shownState = '';
@@ -208,9 +213,48 @@
       // the words as heard: audio tags shape the voice and are not shown; what was heard of a line is measured on these
       case 'line': lineGen = m.gen; queue.push({ el: makeAudio(m), text: untag(m.text), gen: m.gen }); playNext(); break;
       case 'listen':
-        if (listening) listening.pause();
-        if (m.audio) { listening = makeAudio(m); Promise.resolve(listening.play()).catch(() => {}); }
-        note({ tone: 'info', kind: 'listen', label: untag(m.text) ? `“${untag(m.text)}”` : t('d_listen'), detail: m.kind && has('l_' + m.kind) ? t('l_' + m.kind) : m.kind });
+        if (listening) { listening.onended = null; listening.pause(); }
+        if (m.action && m.audio) {
+          const el = makeAudio(m);
+          listening = el;
+          const act = { id: m.id, kind: m.kind, duration_ms: m.duration_ms || 710, startedAt: 0, el };
+          activeAction = act;
+          el.onended = () => {
+            if (activeAction === act) {
+              activeAction = null;
+              send({ type: 'action_playback', id: act.id, kind: act.kind, state: 'completed', duration_ms: act.duration_ms, elapsed_ms: act.duration_ms });
+            }
+          };
+          Promise.resolve(el.play()).then(() => {
+            if (activeAction !== act) return;
+            act.startedAt = performance.now();
+            send({ type: 'action_playback', id: act.id, kind: act.kind, state: 'playing', duration_ms: act.duration_ms, elapsed_ms: 0 });
+          }).catch(() => { if (activeAction === act) activeAction = null; });
+          note({ tone: 'info', kind: 'idle_action', label: m.kind });
+        } else {
+          if (m.audio) { listening = makeAudio(m); Promise.resolve(listening.play()).catch(() => {}); }
+          note({ tone: 'info', kind: 'listen', label: untag(m.text) ? `“${untag(m.text)}”` : t('d_listen'), detail: m.kind && has('l_' + m.kind) ? t('l_' + m.kind) : m.kind });
+        }
+        break;
+      case 'stop_action':
+        if (activeAction && (!m.id || activeAction.id === m.id)) {
+          const act = activeAction; activeAction = null;
+          act.el.onended = null; act.el.pause();
+          const elapsed = act.startedAt ? Math.min(act.duration_ms, Math.max(0, Math.round(performance.now() - act.startedAt))) : 0;
+          send({ type: 'action_playback', id: act.id, kind: act.kind, state: 'interrupted', duration_ms: act.duration_ms, elapsed_ms: elapsed });
+        }
+        break;
+      case 'camera':
+        cameraAvailable = !!m.available;
+        paintCamera();
+        break;
+      case 'camera_pull':
+        if (phase === 'call' && cameraLive && window.JevCamera) {
+          const pulled = window.JevCamera.pull(m.mode || 'focus', m.max_frames);
+          send({ type: 'camera_frames', pull_id: m.id, mode: pulled.mode, revision: pulled.revision, frames: pulled.frames });
+        } else if (m.id) {
+          send({ type: 'camera_frames', pull_id: m.id, mode: m.mode || 'focus', revision: 0, frames: [] });
+        }
         break;
       case 'user':
         setCaption('capUser', m.text, m.partial);
@@ -395,6 +439,44 @@
   function setPhase(p) {
     phase = p; document.body.dataset.phase = p;
     $('call').setAttribute('aria-pressed', String(p === 'call')); $('callLabel').textContent = t(p === 'call' ? 'hang_up' : 'call');
+    paintCamera();
+  }
+  function paintCamera() {
+    const bar = $('cameraBar'), btn = $('cameraToggle'), lbl = $('cameraLabel'), prev = $('cameraPreview');
+    if (!bar || !btn || !lbl || !prev) return;
+    bar.hidden = !(phase === 'call' && cameraAvailable);
+    btn.setAttribute('aria-pressed', String(cameraLive));
+    lbl.textContent = t(cameraLive ? 'camera_off' : 'camera_on');
+    prev.hidden = !(phase === 'call' && cameraLive);
+  }
+  function stopCamera(notify) {
+    if (window.JevCamera) window.JevCamera.stop($('cameraVideo'));
+    const was = cameraLive;
+    cameraLive = false;
+    paintCamera();
+    if (notify && was) send({ type: 'camera', state: 'off' });
+  }
+  async function toggleCamera() {
+    if (phase !== 'call' || !cameraAvailable || !window.JevCamera) return;
+    if (cameraLive) { stopCamera(true); return; }
+    try {
+      await window.JevCamera.start($('cameraVideo'), {
+        onStatus: ({ revision }) => {
+          if (phase === 'call' && cameraLive && !waiting) send({ type: 'camera', state: 'live', revision });
+        },
+        onGlimpse: (batch) => {
+          if (phase === 'call' && cameraLive && !waiting) {
+            send({ type: 'camera_frames', mode: batch.mode, revision: batch.revision, frames: batch.frames });
+          }
+        },
+      });
+      cameraLive = true;
+      paintCamera();
+      send({ type: 'camera', state: 'on', buffered: true, revision: 0 });
+    } catch (e) {
+      stopCamera(false);
+      showNotice(t(e && (e.name === 'NotAllowedError' || e.name === 'SecurityError') ? 'err_cam_denied' : 'err_cam'), true);
+    }
   }
   function resetCall() {
     queue = []; current = null; listening = null; incoming = null; pace = null; logN = 0; capGen = null; capSaid = ''; waiting = null; lineGen = null; played = { gen: null, texts: [] };
@@ -528,6 +610,8 @@
 
   function endCall() {
     if (phase !== 'call') return;
+    stopCamera(true);
+    activeAction = null;
     stopAll(); if (listening) listening.pause();
     const sock = ws; ws = null; if (sock) { try { sock.close(); } catch (e) { /* already closed */ } }
     if (proc) { proc.onaudioprocess = null; proc.disconnect(); proc = null; }
@@ -556,7 +640,9 @@
   }
   function applyHealth(h) {                                    // on load, and again whenever settings are saved
     health = h;
-    const pr = h.providers || {}; $('providers').textContent = ['llm', 'asr', 'tts'].filter((k) => pr[k]).map((k) => `${k} ${pr[k]}`).join(' · ');
+    cameraAvailable = !!h.camera_available;
+    paintCamera();
+    const pr = h.providers || {}; $('providers').textContent = ['llm', 'asr', 'tts', 'vision'].filter((k) => pr[k]).map((k) => `${k} ${pr[k]}`).join(' · ');
     paintSetup();
   }
 
@@ -624,11 +710,12 @@
     document.querySelectorAll('.seg-btn').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.lang === l)));
     $('callLabel').textContent = t(phase === 'call' ? 'hang_up' : 'call'); $('call').title = $('callLabel').textContent;
     $('statusText').textContent = t('st_' + (shownState || 'idle'));
-    renderCards(); paintSetup(); window.JevSettings.relabel();
+    renderCards(); paintSetup(); paintCamera(); window.JevSettings.relabel();
   }
 
   // ---------- wiring ----------
   $('call').onclick = () => (phase === 'call' ? endCall() : startCall());
+  if ($('cameraToggle')) $('cameraToggle').onclick = () => toggleCamera();
   $('call').onmouseenter = () => { island.hot = true; }; $('call').onmouseleave = () => { island.hot = false; };
   document.querySelectorAll('.seg-btn').forEach((b) => { b.onclick = () => { store.set('jev.lang', b.dataset.lang); setLang(b.dataset.lang); }; });
   const drawer = (open) => { document.body.classList.toggle('drawer-open', open); $('drawer').hidden = !open; $('logToggle').setAttribute('aria-expanded', String(open)); };

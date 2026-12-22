@@ -17,7 +17,8 @@ local = ["miniaudio>=1.59", "pywebrtc-audio>=0.2.0,<0.3", "sherpa-onnx>=1.10"]  
 voiceprint = ["speechbrain>=1.0", "torch>=2.1"]   # the caller's voiceprint (adapters/ecapa.py)
 speaker = ["sherpa-onnx>=1.10"]   # the same on a desk, with no torch (adapters/sherpa_speaker.py)
 sound = ["onnxruntime>=1.17", "huggingface_hub>=0.20"]   # "have they finished" from the sound of the voice (adapters/smart_turn.py)
-dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.6", "pywebrtc-audio>=0.2.0,<0.3"]
+vision = ["pillow>=10"]   # call vision: frame decoding, motion pre-filtering, and offline sample builder
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.6", "pywebrtc-audio>=0.2.0,<0.3", "pillow>=10"]
 
 [project.scripts]
 jev-interaction = "jev_interaction.cli:main"
@@ -29,7 +30,7 @@ Homepage = "https://github.com/native-bond-lab/Jev-Interaction"
 include = ["jev_interaction*"]
 
 [tool.setuptools.package-data]
-jev_interaction = ["prompts/*.md", "prompts/speech/*.md", "profiles/*.yaml", "server/web/*", "py.typed"]
+jev_interaction = ["prompts/*.md", "prompts/speech/*.md", "prompts/vision/*.md", "profiles/*.yaml", "server/web/*", "py.typed"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

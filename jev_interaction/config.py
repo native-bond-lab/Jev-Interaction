@@ -176,6 +176,16 @@ class Config:
     far_db: float | None = None        # a voice this many dB under the caller's answered words is someone else's (tested at 10;
                                        # pair it with a voiceprint, or a quiet caller can be dropped)
 
+    # call vision (vision/): active only when a VisionObserver is attached and the caller enables their camera
+    vision_cooldown_s: float = 8.0          # minimum gap between active motion-triggered glimpses
+    vision_refocus_cooldown_s: float = 20.0 # minimum gap between autonomous needs_detail closer looks
+    vision_fresh_s: float = 8.0             # how long a proactive observation stays eligible as current evidence
+    vision_reuse_s: float = 4.0             # maximum age of the latest observation reusable for an inspect turn
+    vision_history_s: float = 60.0          # rolling text-only observation window within one camera epoch
+    vision_history_max: int = 12            # maximum text observations retained in camera_history
+    vision_timeout_s: float = 4.0           # maximum wait on the vision observer before falling back to voice-only
+    vision_idle_actions: bool = False       # opt-in local-PCM idle micro-actions (e.g. soft whistle) for playful profiles
+
     # 0.1 names, accepted with a warning: hold_after_ms is now overlap_ask_ms (it paused the audio then; now it only
     # asks), hold_release_ms has nothing left to do (the line is never paused)
     hold_after_ms: int | None = None

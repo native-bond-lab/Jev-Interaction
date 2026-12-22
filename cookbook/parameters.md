@@ -184,6 +184,21 @@ if there were no print.
 The print needs two answered utterances before it can call anyone a stranger, so a thin print never shuts the caller
 out. Every verdict is in the call log (`voice`, with the similarity), for tuning the two thresholds on your own calls.
 
+### Call vision
+
+Active only when a `VisionObserver` is attached (`VISION_MODEL` set, `pip install "jev-interaction[vision]"`) and the
+caller enables their camera ([docs/vision.md](../docs/vision.md)). Voice-only calls leave all of these unused.
+
+| field | default | what it does |
+|---|---|---|
+| `vision_cooldown_s` | 8.0 | minimum gap between active motion-triggered glimpses |
+| `vision_refocus_cooldown_s` | 20.0 | minimum gap between autonomous `needs_detail` 3-frame closer looks |
+| `vision_fresh_s` | 8.0 | how long a proactive observation remains eligible as current evidence |
+| `vision_reuse_s` | 4.0 | maximum age of the latest observation reusable for an `inspect` turn without re-sampling |
+| `vision_history_s` / `vision_history_max` | 60.0 / 12 | rolling text-only observation window and item cap within one camera epoch |
+| `vision_timeout_s` | 4.0 | maximum wait on the vision observer before falling back to voice-only (`unclear`) |
+| `vision_idle_actions` | False | opt-in local-PCM idle micro-actions (e.g. a soft whistle) during quiet video-call lulls (for playful/companion profiles) |
+
 ### Tested knobs (off by default)
 
 | field | tested at | effect | trade-off |

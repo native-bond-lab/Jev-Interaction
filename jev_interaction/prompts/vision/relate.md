@@ -1,0 +1,1 @@
+Their words just gave a past glimpse new meaning. Let that click for you out loud through the most relevant shared detail. Focus on what you now understand about the moment. Avoid a play-by-play, and leave unrelated details alone.

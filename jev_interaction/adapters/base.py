@@ -66,6 +66,12 @@ class Embedder(Protocol):
     def embed(self, pcm: bytes): ...
 
 
+class VisionObserver(Protocol):
+    """Stateless camera frame observer (adapters/vision.py): inspects sampled JPEG frames for routine glimpses,
+    focused answers, or presence-only checks without retaining image data."""
+    async def observe(self, request) -> object: ...
+
+
 _ENDS = "。！？!?…"
 _CLOSERS = _ENDS + "\"'”’」』）)】] "
 

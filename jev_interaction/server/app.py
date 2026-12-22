@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import json
 import logging
 import os
@@ -32,20 +33,25 @@ paths.load_env()
 from jev_interaction import Profile  # noqa: E402  (after .env, so adapters read the keys)
 from jev_interaction import harness as H  # noqa: E402
 from jev_interaction import preset as preset_config  # noqa: E402
-from jev_interaction.adapters import best_embedder, best_sound, best_vad, registry  # noqa: E402
+from jev_interaction.adapters import best_embedder, best_sound, best_vad, best_vision, registry  # noqa: E402
+from jev_interaction.adapters.vision import decode_payload  # noqa: E402
 from jev_interaction.env import env  # noqa: E402
 from jev_interaction.recorder import Recorder  # noqa: E402
 from jev_interaction.server import personas as PERSONAS  # noqa: E402
 from jev_interaction.server import settings as S  # noqa: E402
 from jev_interaction.session import Session  # noqa: E402
+from jev_interaction.vision import CameraFrame, VisionRequest  # noqa: E402
 
 WEB = paths.WEB
 RECORD = os.getenv("JEV_RECORD_CALLS", "1") != "0"     # call logs in runs/ for replay; a public demo sets 0
 app = FastAPI(title="Jev-Interaction", docs_url=None, redoc_url=None, openapi_url=None)   # a call page, not a public API to browse
 LINES: OrderedDict[str, tuple[str, object]] = OrderedDict()   # line id -> (text, synthesizer); the newest MAX_LINES
 MAX_LINES = 2000
+ACTION_AUDIO: OrderedDict[str, bytes] = OrderedDict()         # action id -> local WAV bytes (never calls external TTS)
+MAX_ACTION_AUDIO = 64
 WHOLE: OrderedDict[str, asyncio.Task] = OrderedDict()         # line id -> its whole audio, for clients that ask in byte ranges
 MAX_WHOLE = 64
+VISION_MAX_BODY = 1_258_291                                   # 1.2 MiB request cap for POST /api/call/vision
 MAX_CALLS = int(os.getenv("MAX_CONCURRENT_CALLS", "0"))     # 0 = no limit; set it for a public demo (e.g. a HF Space)
 MAX_CALL_S = float(os.getenv("MAX_CALL_SECONDS", "0"))      # 0 = no limit
 ENROLL_MAX_BYTES = 35 * 16000 * 2        # at most 35 s of voice before the call is read for the voiceprint
@@ -53,6 +59,7 @@ DAY_BUDGET_S = 60 * float(os.getenv("MAX_CALL_MINUTES_PER_DAY", "0"))   # 0 = no
 VAD_NAME = type(best_vad()).__name__     # which ear this server has: TenVAD, or EnergyVAD without the ten-vad package
 EMBEDDER = best_embedder()               # the caller's voiceprint: JEV_VOICEPRINT's provider, ECAPA by default (loads in the background)
 SOUND = best_sound()                     # "have they finished" from the voice: JEV_SOUND's provider, SmartTurn by default (background load)
+VISION = best_vision()                   # stateless call vision observer: enabled when VISION_MODEL is configured
 MAX_WAITING = int(os.getenv("MAX_WAITING_CALLS", "20"))     # callers held in line when every line is taken; more than this hear busy
 LOG = logging.getLogger("uvicorn.error")   # uvicorn's own logger: the lines land beside its access log
 ACTIVE = {"calls": 0}
@@ -194,18 +201,62 @@ def voiceprint_state() -> str:
     return "ready" if EMBEDDER.ready else ("failed" if getattr(EMBEDDER, "error", "") else "loading")
 
 
+def vision_state() -> str:
+    """off (VISION_MODEL not set or JEV_VISION=off) | ready"""
+    return "ready" if VISION is not None else "off"
+
+
 @app.get("/api/health")
 def health():
     missing = registry.missing_settings()
     llm = f"{os.getenv('LLM_MODEL', '')} @ {os.getenv('LLM_BASE_URL', '')}" if os.getenv("LLM_BASE_URL") else None
     return {"ready": not missing, "missing": missing, "preset": os.getenv("JEV_PRESET", "recommended"),
-            "vad": VAD_NAME, "voiceprint": voiceprint_state(), "sound": sound_state(),
+            "vad": VAD_NAME, "voiceprint": voiceprint_state(), "sound": sound_state(), "vision": vision_state(),
+            "camera_available": VISION is not None,
             "providers": {"judge": env("JUDGE_MODEL", "JEV_MODEL", *(("LLM_MODEL",) if registry.selected("judge") != "jev" else ()), default="jev-latest"), "llm": llm, "asr": registry.selected("asr"),
                           "tts": registry.selected("tts"), "sound": registry.selected("sound") if SOUND else None,
-                          "voiceprint": registry.selected("voiceprint") if EMBEDDER else None}, "speech": registry.speech_style(),
+                          "voiceprint": registry.selected("voiceprint") if EMBEDDER else None,
+                          "vision": registry.selected("vision") if VISION else None}, "speech": registry.speech_style(),
             "harness": None if HUB is None else [{"id": k.id, "harness": k.harness, "cwd": k.cwd, "busy": k.busy,
                                                    "bound": k.id == HUB.bound_link_id} for k in HUB.links.values()],
             "local": bool(LOCAL)}
+
+
+@app.post("/api/call/vision")
+async def call_vision(request: Request):
+    """Stateless vision observation endpoint (Bearer-authenticated via JEV_CALL_VISION_TOKEN)."""
+    token = (os.getenv("JEV_CALL_VISION_TOKEN") or "").strip()
+    if not token or VISION is None:
+        raise HTTPException(503, "call vision endpoint is not enabled")
+    auth = request.headers.get("authorization", "")
+    prefix, _, presented = auth.partition(" ")
+    if prefix.lower() != "bearer" or not hmac.compare_digest(presented.strip(), token):
+        raise HTTPException(401, "unauthorized")
+    raw = await request.body()
+    if len(raw) > VISION_MAX_BODY:
+        raise HTTPException(413, "request too large")
+    try:
+        body = json.loads(raw)
+        _, question, focus_context, presence_only = decode_payload(body)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, f"invalid vision payload: {exc}") from exc
+    frames = [
+        CameraFrame(
+            jpeg=base64.b64decode(item["jpeg"], validate=True),
+            age_ms=item["age_ms"],
+            rotation=item.get("rotation", 0),
+        )
+        for item in body["frames"]
+    ]
+    res = await VISION.observe(
+        VisionRequest(frames=frames, question=question, focus_context=focus_context, presence_only=presence_only)
+    )
+    out: dict = {"status": res.status}
+    if res.observation:
+        out["observation"] = res.observation
+    if res.needs_detail:
+        out["needs_detail"] = True
+    return out
 
 
 def _who(request) -> tuple[str | None, str, str]:
@@ -300,6 +351,17 @@ async def tts(line_id: str, request: Request):
     """A line's audio. Streamed as it is synthesized, so playing starts on the first chunk. A player that asks for byte
     ranges instead (Safari and every iPhone browser probe with "bytes=0-1" and play nothing unless they get that part
     back) is given the parts it asks for from the whole line, synthesized once."""
+    action_wav = ACTION_AUDIO.get(line_id)
+    if action_wav is not None:
+        asked = request.headers.get("range", "").strip()
+        if not asked or asked == "bytes=0-":
+            return Response(action_wav, media_type="audio/wav", headers={"Accept-Ranges": "bytes"})
+        part = byte_range(asked, len(action_wav))
+        if part is None:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{len(action_wav)}"})
+        start, end = part
+        return Response(action_wav[start:end + 1], status_code=206, media_type="audio/wav",
+                        headers={"Content-Range": f"bytes {start}-{end}/{len(action_wav)}", "Accept-Ranges": "bytes"})
     found = LINES.get(line_id)
     if found is None:
         raise HTTPException(404)
@@ -495,7 +557,13 @@ async def call(ws: WebSocket):
         nonlocal synth
         if event.get("type") == "persona":       # someone else is on the line from here: their voice for the lines after
             synth = make_synthesizer(cast[event["id"]], event["id"])
-        if event.get("type") in ("line", "listen"):
+        if event.get("type") == "listen" and event.get("action") and session is not None:
+            wav = session.action_audio.get(event["id"])
+            if wav is not None:
+                ACTION_AUDIO[event["id"]] = wav
+                while len(ACTION_AUDIO) > MAX_ACTION_AUDIO:
+                    ACTION_AUDIO.popitem(last=False)
+        elif event.get("type") in ("line", "listen"):
             LINES[event["id"]] = (event["text"], synth)
             while len(LINES) > MAX_LINES:
                 LINES.popitem(last=False)
@@ -513,7 +581,8 @@ async def call(ws: WebSocket):
                           responder=registry.create("llm"), vad=best_vad(), config=cfg, cast=cast, embedder=EMBEDDER, sound=SOUND,
                           executors={HUB.kind: HUB.executor()} if HUB is not None else None,
                           owner_print=paths.home() / "voiceprint.npz" if HUB is not None else None,   # theirs, kept here
-                          recorder=Recorder(paths.runs_dir() / f"call-{time.strftime('%Y%m%d-%H%M%S')}.jsonl" if RECORD else None))
+                          recorder=Recorder(paths.runs_dir() / f"call-{time.strftime('%Y%m%d-%H%M%S')}.jsonl" if RECORD else None),
+                          vision=VISION)
         session.recognizer_factory = lambda: make_recognizer(language)
         if voice and EMBEDDER is not None:
             try:
@@ -528,6 +597,7 @@ async def call(ws: WebSocket):
             HUB.attach(session)
         try:
             await session.start()
+            await ws.send_text(json.dumps({"type": "camera", "available": VISION is not None, "live": False}))
         except Exception as exc:  # noqa: BLE001 - e.g. the recognizer refused the key: tell the page, end the call
             why = f"start failed: {type(exc).__name__}: {str(exc)[:160]}"
             await ws.send_text(json.dumps({"type": "error", "what": "start", "text": why.removeprefix("start failed: ")}))

@@ -16,6 +16,7 @@ from .adapters.base import Segment
 from .config import Config
 from .profile import Profile
 from .session import Session
+from .vision import VisionRequest, VisionResult
 
 
 class FakeJudge:
@@ -140,6 +141,23 @@ class FakeSynthesizer:
         yield text.encode("utf-8")
 
 
+class FakeVisionObserver:
+    """Scripted VisionObserver for tests: returns queued results or calls a handler, recording each VisionRequest."""
+
+    def __init__(self, results: list[VisionResult] | Callable[[VisionRequest], VisionResult] | None = None):
+        self._handler = results if callable(results) else None
+        self._queue = list(results) if isinstance(results, list) else []
+        self.seen: list[VisionRequest] = []
+
+    async def observe(self, request: VisionRequest) -> VisionResult:
+        self.seen.append(request)
+        if self._handler is not None:
+            return self._handler(request)
+        if self._queue:
+            return self._queue.pop(0)
+        return VisionResult(status="present" if request.presence_only else "ignored")
+
+
 _scripted_sessions: list[Session] = []
 
 
@@ -152,7 +170,7 @@ async def close_scripted_sessions() -> None:
 
 def scripted_session(answers: dict | None = None, policies: dict | None = None, profile: Profile | None = None,
                      send: Callable[[dict], Awaitable[None]] | None = None, embedder=None, sound=None, executors=None, owner_print=None,
-                     **config) -> tuple[Session, list[dict], FakeJudge]:
+                     vision=None, **config) -> tuple[Session, list[dict], FakeJudge]:
     """A session on fakes, plus the list its events land in and its judge. `config` overrides Config fields."""
     events: list[dict] = []
 
@@ -164,7 +182,7 @@ def scripted_session(answers: dict | None = None, policies: dict | None = None, 
     judge = FakeJudge(answers)
     s = Session(profile or Profile("Mara Quinn", task="A companion who chats.", manner="Chatty listener."), send=collect,
                 judge=judge, recognizer=FakeRecognizer(), responder=FakeResponder(), vad=FakeVAD(), config=cfg,
-                embedder=embedder, sound=sound, executors=executors, owner_print=owner_print)
+                embedder=embedder, sound=sound, executors=executors, owner_print=owner_print, vision=vision)
     _scripted_sessions.append(s)
     return s, events, judge
 

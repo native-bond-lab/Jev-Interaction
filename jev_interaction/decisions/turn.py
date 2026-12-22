@@ -19,6 +19,7 @@ from ..judge import bailian as B
 from ..judge import questions as Q
 from ..judge import state as S
 from ..judge.client import probs as P
+from ..vision import action_turn_question, focus_question, look_question
 from .base import Decision
 from .cut_in import CUT_IN
 from .handover import HANDOVER
@@ -129,6 +130,17 @@ class Turn(Decision):
                 qs.update(B.asked_quiet())
             else:
                 qs["asked_quiet"] = Q.asked_quiet(s.p.short)
+        if s.camera_live:
+            qs["vision"] = look_question()
+            candidate = s.camera_timeline.fresh_candidate(s.ledger.clock())
+            ctx["vision_candidate"] = candidate
+            if candidate is not None:
+                qs["evidence"] = focus_question()
+        action = s.action_snapshot()
+        if action is not None:
+            ctx["action_seq"] = s.actions.seq
+            ctx["action_snapshot"] = action
+            qs["action_turn"] = action_turn_question()
         return qs
 
     def state(self, s, ctx):
@@ -139,6 +151,12 @@ class Turn(Decision):
             state = CUT_IN.pointed(state, s)
         if s.voice_reading():
             state["voice_check"] = s.voice_reading()
+        if s.camera_live:
+            state["recent_camera"] = s.camera_timeline.recent(s.ledger.clock(), s.ledger.turns)
+            if ctx.get("vision_candidate") is not None:
+                state["fresh_candidate"] = ctx["vision_candidate"]
+        if ctx.get("action_snapshot") is not None:
+            state["character_action"] = ctx["action_snapshot"]
         return state
 
     @staticmethod
@@ -165,9 +183,25 @@ class Turn(Decision):
         s.quiet_hint = False
         # a failed judge: p(finished) 0, so the turn is answered at the pace's longest wait
         finished = Q.finished(answers)
+        action_seq = ctx.get("action_seq")
+        if action_seq and "action_turn" in answers:
+            action_probs = P(answers, "action_turn")
+            action_choice = (answers.get("action_turn") or {}).get("choice") or (
+                max(action_probs, key=action_probs.get) if action_probs else "other"
+            )
+            s.actions.set_reaction(action_choice, action_seq)
+            if Q.only_a_sound(s.utt.text) and action_probs.get("caught", 0.0) >= 0.8:
+                answers = {**answers, "sound": {"probabilities": {"reply": 1.0}}}
         reply = P(answers, "sound").get("reply")
         if reply is not None:                                       # only a sound: `done` cannot tell "mm-hmm" from "um..."
             finished = 1.0 if reply >= s.cfg.sound_reply_min else 0.0
+        if s.camera_live:
+            s.plan_vision_turn(
+                s.utt.id,
+                s.utt.text,
+                answers,
+                has_candidate=ctx.get("vision_candidate") is not None,
+            )
         if quiet:                                                   # an order to be quiet is complete by definition:
             go = True                                               # answer it now, not at the pace's longest wait
         elif s.sound_ready() and s.cfg.sound_rule == "and":         # the words' own line; the sound must agree too (on_tick)

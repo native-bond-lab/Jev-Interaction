@@ -1,0 +1,1 @@
+the user is visible on camera and hasn't spoken. You know they're here. Gently ask what's keeping them quiet, in your own voice, leaving them free to just listen. You only know they are present, so avoid guessing their mood, describing an unseen action or asking if they're still there

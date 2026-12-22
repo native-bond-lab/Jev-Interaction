@@ -31,8 +31,10 @@ SELECTOR = {"asr": "ASR_PROVIDER", "tts": "TTS_PROVIDER",     # nodes with a cho
 DEFAULT: dict[str, str | None] = {"judge": "jev", "llm": "openai-compatible", "asr": None, "tts": None}
 # Optional local models beside the four nodes: on when their package is installed, never a setup step. The setting
 # names the provider; "off" (or "0") turns the node off, "on" (or "1") is the built-in one.
-OPTIONAL = {"sound": ("Sound model", "声音模型"), "voiceprint": ("Voiceprint", "声纹")}
-OPTIONAL_SELECTOR = {"sound": ("JEV_SOUND", "smart-turn"), "voiceprint": ("JEV_VOICEPRINT", "ecapa")}
+OPTIONAL = {"sound": ("Sound model", "声音模型"), "voiceprint": ("Voiceprint", "声纹"),
+            "vision": ("Call vision", "通话视觉")}
+OPTIONAL_SELECTOR = {"sound": ("JEV_SOUND", "smart-turn"), "voiceprint": ("JEV_VOICEPRINT", "ecapa"),
+                     "vision": ("JEV_VISION", "openai-compatible")}
 
 
 @dataclass(frozen=True)
@@ -487,3 +489,22 @@ def _sherpa_speaker(**_):
 
 
 register("voiceprint", "sherpa", _sherpa_speaker, label="CAM++ (sherpa-onnx)")
+
+
+def _openai_vision(**options):
+    """OpenAI-compatible multimodal vision observer (adapters/vision.py). Active only when VISION_MODEL is set."""
+    if not (options.get("model") or os.getenv("VISION_MODEL")):
+        return None
+    if not (options.get("base_url") or os.getenv("VISION_BASE_URL") or os.getenv("LLM_BASE_URL")):
+        return None
+    from .vision import OpenAIVisionObserver
+    return OpenAIVisionObserver(**options)
+
+
+register("vision", "openai-compatible", _openai_vision, [
+    Setting("VISION_BASE_URL", "Vision endpoint (defaults to LLM_BASE_URL)", "视觉接口地址（默认同大模型）"),
+    Setting("VISION_API_KEY", "Vision API key (defaults to LLM_API_KEY)", "视觉密钥（默认同大模型）", secret=True),
+    Setting("VISION_MODEL", "Vision model", "视觉模型", hint="grok-4.3"),
+    Setting("VISION_TIMEOUT_S", "Vision timeout (s)", "视觉超时（秒）", default="3.2"),
+    Setting("VISION_POSE_MODEL", "Optional MediaPipe Pose Lite .task path", "可选 MediaPipe Pose Lite 模型路径")],
+    label="OpenAI-compatible vision model")

@@ -9,7 +9,7 @@
 Response latency is mostly the responder's first line: a faster model there makes the whole call faster, and the
 interaction decisions do not change.
 """
-from .base import VAD, Embedder, Recognizer, Responder, Segment, SoundModel, Synthesizer
+from .base import VAD, Embedder, Recognizer, Responder, Segment, SoundModel, Synthesizer, VisionObserver
 from .energy_vad import EnergyVAD
 
 
@@ -40,7 +40,7 @@ def _local(kind: str):
         except Exception as exc:  # noqa: BLE001 - a plugin that fails to build must not stop the server
             logging.getLogger(__name__).warning("%s %r not available: %s", kind, name, exc)
             model = None
-        if model is not None:
+        if model is not None and callable(getattr(model, "warm", None)):
             model.warm()
         _LOCAL[(kind, name)] = model
     return _LOCAL[(kind, name)]
@@ -58,5 +58,11 @@ def best_sound() -> SoundModel | None:
     return _local("sound")
 
 
-__all__ = ["VAD", "Recognizer", "Responder", "Synthesizer", "Embedder", "SoundModel", "Segment", "EnergyVAD", "best_vad",
-           "best_embedder", "best_sound"]
+def best_vision() -> VisionObserver | None:
+    """Stateless multimodal observer for video calls: JEV_VISION names the provider (openai-compatible by default,
+    enabled when VISION_MODEL is configured); "off" disables camera vision."""
+    return _local("vision")
+
+
+__all__ = ["VAD", "Recognizer", "Responder", "Synthesizer", "Embedder", "SoundModel", "VisionObserver", "Segment",
+           "EnergyVAD", "best_vad", "best_embedder", "best_sound", "best_vision"]

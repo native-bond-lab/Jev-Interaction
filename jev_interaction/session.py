@@ -23,6 +23,7 @@ sleep {why}, wake {why}. Client messages: playback {state: playing | idle}, hear
 from __future__ import annotations
 
 import asyncio
+import base64
 import difflib
 import json
 import os
@@ -35,11 +36,12 @@ from dataclasses import asdict
 
 from . import speaking
 from . import tasks as T
-from .adapters.base import VAD, Recognizer, Responder, Segment
+from .adapters.base import VAD, Recognizer, Responder, Segment, VisionObserver
 from .config import Config, Pace, barge_stop_after_ms
 from .decisions import DECISIONS, Decision
 from .decisions import remark as session_remark
 from .decisions import report as task_report
+from .decisions import vision as vision_decision
 from .judge import JevClient
 from .judge.client import probs as P
 from .judge.state import Now
@@ -47,6 +49,20 @@ from .ledger import Ledger, Turn
 from .profile import Profile
 from .recorder import Recorder
 from .utterance import Utterance, frame_db, is_far
+from .vision import (
+    WHISTLE_MS,
+    ActionTracker,
+    CameraFrame,
+    CameraTimeline,
+    FrameBuffer,
+    VisionRequest,
+    VisionResult,
+    evidence_action,
+    explicit_look,
+    pcm_to_wav,
+    prompt_text,
+    visual_move,
+)
 from .voiceprint import MIN_ENROLL, Voiceprint, voiced_parts
 
 SYSTEM_TEMPLATE = (__import__("pathlib").Path(__file__).parent / "prompts" / "system.md").read_text(encoding="utf-8")
@@ -140,7 +156,8 @@ class Session:
     def __init__(self, profile: Profile, *, send: Callable[[dict], Awaitable[None]], judge: JevClient, recognizer: Recognizer,
                  responder: Responder, vad: VAD, config: Config | None = None, recorder: Recorder | None = None,
                  system_template: str = SYSTEM_TEMPLATE, speech: str | None = None, cast: dict[str, Profile] | None = None,
-                 embedder=None, sound=None, executors: dict[str, T.Executor] | None = None, owner_print=None):
+                 embedder=None, sound=None, executors: dict[str, T.Executor] | None = None, owner_print=None,
+                 vision: VisionObserver | None = None):
         self.p, self.cfg, self.send_event = profile, config or Config(), send
         self.safe_words = configured_safe_words(self.cfg)
         self.quiet_words = configured_quiet_words()
@@ -274,6 +291,43 @@ class Session:
         self._tasks: set[asyncio.Task] = set()
         self.closed = False
 
+        # call vision & idle character micro-actions (vision/)
+        self.vision: VisionObserver | None = vision
+        self.camera_buffer = FrameBuffer(cooldown_s=self.cfg.vision_cooldown_s)
+        self.camera_timeline = CameraTimeline(
+            max_age_s=self.cfg.vision_history_s,
+            max_items=self.cfg.vision_history_max,
+            reuse_s=self.cfg.vision_reuse_s,
+        )
+        self.actions = ActionTracker()
+        self.action_audio: dict[str, bytes] = {}
+        self._vision_epoch: int = 0
+        self._vision_at: float = 0.0
+        self._vision_result: VisionResult | None = None
+        self._vision_seq: int = 0
+        self._vision_busy: bool = False
+        self._vision_task: asyncio.Task | None = None
+        self._vision_plan: str = "none"
+        self._vision_plan_utt: int = 0
+        self._vision_plan_text: str = ""
+        self._vision_reuse_at: float = 0.0
+        self._vision_open_until: float = 0.0
+        self._vision_next_welcome: float = 0.0
+        self._vision_welcome_asked: bool = False
+        self._vision_space_until: float = 0.0
+        self._vision_next_focus: float = 0.0
+        self._vision_present_until: float = 0.0
+        self._vision_offered: bool = False
+        self._idle_action_tried: bool = False
+        self._action_stop_sent: str = ""
+        # Optional client-buffered camera mode (browser holds the 8 s rolling buffer and serves camera_pull)
+        self._client_camera_buffered: bool = False
+        self._client_camera_epoch: int = 0
+        self._client_camera_seq: int = 0
+        self._client_camera_revision: int = 0
+        self._client_camera_last_at: float = 0.0
+        self._vision_pulls: dict[str, asyncio.Future] = {}
+
     # ------------------------------------------------------------------ lifecycle
     async def start(self, greet: bool = True):
         try:
@@ -301,6 +355,17 @@ class Session:
     async def close(self):
         self.closed = True
         self.gen += 1
+        self._cancel_vision()
+        self._clear_vision_pulls()
+        self._client_camera_buffered = False
+        self._client_camera_epoch = 0
+        self._client_camera_last_at = 0.0
+        self.camera_buffer.close()
+        self.camera_timeline.clear()
+        self.actions.clear()
+        self.action_audio.clear()
+        self._vision_result = None
+        self._vision_epoch = 0
         tasks = list(self._tasks)
         for t in tasks:
             t.cancel()
@@ -456,6 +521,10 @@ class Session:
         else:
             self.voice_run_ms = 0
         if voiced:
+            stop_action_id = self.actions.mark_user_overlap()
+            if stop_action_id and stop_action_id != self._action_stop_sent:
+                self._action_stop_sent = stop_action_id
+                await self.send(type="stop_action", id=stop_action_id)
             if self.utt is None:
                 self._open_utterance()
             elif self.silence_ms >= self.cfg.pause_mark_ms:     # their voice is back after a pause inside the turn
@@ -507,10 +576,14 @@ class Session:
             if (msg.get("state") == "playing" and self.response_state is not None
                     and self.response_state.get("gen") == playback_gen):
                 self.response_state["played"] = True
+            if msg.get("state") == "playing" and playback_gen is not None:
+                self.camera_timeline.mark_played(playback_gen)
             pending = self.pending_task_reports.get(playback_gen)
             if msg.get("state") == "playing" and pending is not None:
                 pending["played"] = True
             completed = msg.get("complete") is not False
+            if msg.get("state") == "idle" and completed and playback_gen is not None:
+                self.camera_timeline.mark_played(playback_gen)
             if (msg.get("state") == "idle" and self.response_state is not None
                     and self.response_state.get("gen") == playback_gen and self.response_state.get("played")):
                 self.response_state["playback_idle"] = completed
@@ -544,6 +617,39 @@ class Session:
             await self.wake("client")
         elif msg.get("type") == "typing":         # they are writing to it instead of speaking
             self.typed()
+        elif msg.get("type") == "camera":
+            state = msg.get("state")
+            if state == "off":
+                self.on_camera_off()
+            elif state == "on" and msg.get("buffered") is True and self.vision is not None:
+                self._client_camera_seq += 1
+                self._client_camera_buffered = True
+                self._client_camera_epoch = self._client_camera_seq
+                rev = msg.get("revision", 0)
+                self._client_camera_revision = rev if type(rev) is int and rev >= 0 else 0
+                self._client_camera_last_at = self._now()
+            elif state == "live" and self._client_camera_buffered and self.vision is not None:
+                if self._client_camera_epoch == 0:
+                    self._client_camera_seq += 1
+                    self._client_camera_epoch = self._client_camera_seq
+                rev = msg.get("revision")
+                if type(rev) is int and rev >= 0:
+                    self._client_camera_revision = rev
+                self._client_camera_last_at = self._now()
+        elif msg.get("type") == "camera_frame":
+            raw = msg.get("jpeg")
+            if isinstance(raw, str) and raw:
+                try:
+                    jpeg = base64.b64decode(raw, validate=True)
+                except ValueError:
+                    return
+                rotation = msg.get("rotation", 0)
+                if type(rotation) is int:
+                    self.on_camera_frame(jpeg, rotation=rotation)
+        elif msg.get("type") == "camera_frames":
+            self._on_camera_frames(msg)
+        elif msg.get("type") == "action_playback":
+            self.on_action_playback(msg)
         elif msg.get("type") == "heard":
             heard = (msg.get("text") or "").strip()
             turn = self.replies.get(msg.get("gen"))
@@ -1438,6 +1544,7 @@ class Session:
             self.beat = {"frames": 0, "voiced": 0, "words": 0, "asr_frames_sent": 0, "asr_restarts": 0, "at": now}
         if await self._tasks_tick(now):           # a task's news is being told, or the session is asleep
             return
+        await self._watch_camera(now)
         for d in list(self.decisions.values()):
             if await d.on_tick(self, now):        # it answered or dropped the words: the rest look again next tick
                 break
@@ -1865,9 +1972,628 @@ class Session:
                         accent=(new.extra.get("display") or {}).get("accent"))
         await self.respond("take_over", who=old.short)
 
+    # ------------------------------------------------------------------ call vision & idle character actions
+    @staticmethod
+    def _now() -> float:
+        return time.monotonic()
+
+    @staticmethod
+    def _norm_words(text: str) -> str:
+        return re.sub(r"[\W_]+", "", (text or "").lower())
+
+    CLIENT_CAMERA_STALL_S = 3.0
+    CAMERA_PULL_TIMEOUT_S = 1.5
+
+    def _client_camera_live(self, now: float | None = None) -> bool:
+        if not self._client_camera_buffered or self._client_camera_epoch == 0:
+            return False
+        ts = self._now() if now is None else now
+        if ts - self._client_camera_last_at > self.CLIENT_CAMERA_STALL_S:
+            self._client_camera_epoch = 0
+            self._clear_vision_pulls()
+            return False
+        return True
+
+    def _active_camera_epoch(self, now: float | None = None) -> int:
+        if self.vision is None:
+            return 0
+        srv = self.camera_buffer.current()
+        if srv:
+            return srv
+        return self._client_camera_epoch if self._client_camera_live(now) else 0
+
+    def _latest_camera_revision(self) -> tuple[int, int]:
+        """Return (active_epoch, latest_revision) across server-buffered or client-buffered camera."""
+        epoch, frame = self.camera_buffer.latest()
+        if epoch and frame is not None:
+            return epoch, frame.revision
+        if self._client_camera_live():
+            return self._client_camera_epoch, self._client_camera_revision
+        return 0, -1
+
+    def _clear_vision_pulls(self) -> None:
+        pulls = list(self._vision_pulls.values())
+        self._vision_pulls.clear()
+        for fut in pulls:
+            if not fut.done():
+                fut.set_result((0, []))
+
+    def _decode_client_frames(self, raw_frames: object, revision: int) -> list[CameraFrame]:
+        if not isinstance(raw_frames, list) or not raw_frames or len(raw_frames) > 9:
+            return []
+        out: list[CameraFrame] = []
+        for item in raw_frames:
+            if not isinstance(item, dict):
+                return []
+            raw = item.get("jpeg")
+            age = item.get("age_ms", 0)
+            rot = item.get("rotation", 0)
+            if not isinstance(raw, str) or not raw or len(raw) > 128000:
+                return []
+            if type(age) is not int or age < 0 or age >= 8500 or rot not in (0, 90, 180, 270):
+                return []
+            try:
+                jpeg = base64.b64decode(raw, validate=True)
+            except ValueError:
+                return []
+            out.append(CameraFrame(jpeg=jpeg, age_ms=age, rotation=rot, revision=revision))
+        return out
+
+    def _on_camera_frames(self, msg: dict) -> None:
+        if self.closed or self.vision is None:
+            return
+        rev = msg.get("revision")
+        if type(rev) is int and rev >= 0:
+            self._client_camera_revision = rev
+        self._client_camera_last_at = self._now()
+        epoch = self._active_camera_epoch()
+        frames = self._decode_client_frames(msg.get("frames"), self._client_camera_revision)
+        pull_id = msg.get("pull_id")
+        if isinstance(pull_id, str) and pull_id in self._vision_pulls:
+            fut = self._vision_pulls.pop(pull_id)
+            if not fut.done():
+                fut.set_result((epoch, frames))
+            return
+        if (
+            msg.get("mode") == "glimpse"
+            and epoch
+            and frames
+            and not self._vision_busy
+            and not self.safe_hold
+            and not self.hanging_up
+            and not self.asleep
+            and not (self.generating and self._vision_plan == "focusing")
+        ):
+            if self._vision_epoch != epoch:
+                self._vision_epoch = epoch
+            self._observe_scene(epoch, frames, detail="")
+
+    async def _pull_camera_frames(self, mode: str, max_frames: int) -> tuple[int, list[CameraFrame]]:
+        """Acquire frames synchronously from server FrameBuffer or on-demand from a client-buffered browser."""
+        if self.camera_buffer.current():
+            if mode == "presence":
+                epoch, frame = self.camera_buffer.latest()
+                return (epoch, [frame]) if (epoch and frame is not None) else (0, [])
+            epoch, frames = self.camera_buffer.take(active=False)
+            if epoch and frames and len(frames) > max_frames:
+                frames = frames[-max_frames:]
+            return epoch, frames
+        epoch = self._active_camera_epoch()
+        if not epoch or not self._client_camera_buffered:
+            return 0, []
+        pull_id = uuid.uuid4().hex
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._vision_pulls[pull_id] = fut
+        try:
+            await self.send(type="camera_pull", id=pull_id, mode=mode, max_frames=max_frames)
+            pulled_epoch, frames = await asyncio.wait_for(fut, min(self.CAMERA_PULL_TIMEOUT_S, self.cfg.vision_timeout_s))
+            if pulled_epoch != epoch:
+                return 0, []
+            return pulled_epoch, frames[:max_frames]
+        except Exception:  # noqa: BLE001 - pull timeout falls back cleanly without blocking voice
+            return 0, []
+        finally:
+            self._vision_pulls.pop(pull_id, None)
+
+    @property
+    def camera_available(self) -> bool:
+        return self.vision is not None
+
+    @property
+    def camera_live(self) -> bool:
+        return self._active_camera_epoch() != 0
+
+    def on_camera_frame(self, jpeg: bytes, *, rotation: int = 0) -> bool:
+        """Ingest one camera JPEG frame into RAM for this call (ignored when vision is unavailable)."""
+        if self.closed or self.vision is None:
+            return False
+        return self.camera_buffer.push(jpeg, rotation=rotation)
+
+    def on_camera_off(self) -> None:
+        """Immediately clear buffered camera frames, observation timeline, and any in-flight vision request."""
+        self._cancel_vision()
+        self._clear_vision_pulls()
+        self._client_camera_buffered = False
+        self._client_camera_epoch = 0
+        self._client_camera_last_at = 0.0
+        self.camera_buffer.reset()
+        self.camera_timeline.clear()
+        self._vision_epoch = 0
+        self._vision_result = None
+        self._vision_at = 0.0
+        self._vision_plan = "none"
+        self._vision_open_until = 0.0
+        self._vision_welcome_asked = False
+        self._vision_present_until = 0.0
+        self._vision_offered = False
+        self.rec.write("vision", what="camera_off")
+
+    def _cancel_vision(self) -> None:
+        task = self._vision_task
+        self._vision_task = None
+        self._vision_busy = False
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _fresh_vision(self, now: float | None = None) -> bool:
+        ts = self._now() if now is None else now
+        return (
+            self._vision_result is not None
+            and self._vision_epoch != 0
+            and self._vision_epoch == self._active_camera_epoch(ts)
+            and ts - self._vision_at < self.cfg.vision_fresh_s
+        )
+
+    def _visual_gap(self, quiet_s: float, now: float) -> bool:
+        return (
+            self._fresh_vision(now)
+            and self._vision_result is not None
+            and self._vision_result.use == "speak"
+            and not self._vision_offered
+            and self.utt is None
+            and not self.hanging_up
+            and not self.safe_hold
+            and not self.quiet_mode()
+            and not self.speaking
+            and not self.generating
+            and not self.asleep
+            and now >= self.actions.sound_until
+            and now >= self._vision_space_until
+            and quiet_s >= 2.0
+            and self.pace == "normal"
+        )
+
+    def can_amuse(self, quiet_s: float) -> bool:
+        now = self._now()
+        enabled = self.cfg.vision_idle_actions or bool(self.p.extra.get("vision_idle_actions"))
+        return (
+            enabled
+            and quiet_s >= self.cfg.check_min_quiet_s
+            and not self._idle_action_tried
+            and self.camera_live
+            and self.utt is None
+            and not self.speaking
+            and not self.generating
+            and not self.safe_hold
+            and not self.quiet_mode()
+            and not self.hanging_up
+            and not self.asleep
+            and not self.actions.pending
+            and now >= self.actions.sound_until
+            and now >= self._vision_space_until
+            and self.pace == "normal"
+            and not self._fresh_vision(now)
+        )
+
+    def action_snapshot(self) -> dict | None:
+        return self.actions.snapshot()
+
+    async def start_character_action(self, kind: str, pcm: bytes | None = None) -> bool:
+        """Play a whitelisted local-PCM micro-action (e.g. soft whistle) over the listen channel without TTS."""
+        if (
+            self.speaking
+            or self.generating
+            or self.utt is not None
+            or self.safe_hold
+            or self.hanging_up
+            or self._now() < self.actions.sound_until
+        ):
+            return False
+        action_id = uuid.uuid4().hex
+        clip = self.actions.begin(kind, action_id, pcm=pcm, sample_rate=self.cfg.sample_rate)
+        if clip is None:
+            return False
+        duration_ms = WHISTLE_MS if (kind == "whistle" and pcm is None) else max(1, len(clip) * 1000 // (self.cfg.sample_rate * 2))
+        self.action_audio[action_id] = pcm_to_wav(clip, self.cfg.sample_rate)
+        while len(self.action_audio) > 16:
+            self.action_audio.pop(next(iter(self.action_audio)))
+        self._action_stop_sent = ""
+        self.rec.write("character_action", kind=kind, phase="queued", duration_ms=duration_ms)
+        await self.send(
+            type="listen",
+            id=action_id,
+            text="",
+            kind=kind,
+            audio=f"/tts/{action_id}",
+            action=True,
+            duration_ms=duration_ms,
+        )
+        return True
+
+    def on_action_playback(self, msg: dict) -> None:
+        """Process client playback receipts for standalone character micro-actions."""
+        action_id = str(msg.get("id") or "")
+        kind = str(msg.get("kind") or "")
+        state = str(msg.get("state") or "")
+        duration_ms = msg.get("duration_ms")
+        elapsed_ms = msg.get("elapsed_ms")
+        if type(duration_ms) is not int:
+            return
+        updated = self.actions.on_playback(
+            action_id=action_id,
+            kind=kind,
+            state=state,
+            duration_ms=duration_ms,
+            elapsed_ms=elapsed_ms if type(elapsed_ms) is int else None,
+            user_active=self.utt is not None,
+        )
+        if updated:
+            self.rec.write("character_action", kind=kind, phase=state, duration_ms=duration_ms)
+
+    async def _watch_camera(self, now: float) -> None:
+        """Engine-loop camera watcher: epoch transitions, pruning, active glimpses, camera-opened welcome, visual gap."""
+        if self.vision is None:
+            return
+        epoch = self._active_camera_epoch(now)
+        if epoch != self._vision_epoch:
+            self._cancel_vision()
+            self.camera_timeline.clear()
+            self._vision_epoch = epoch
+            self._vision_result = None
+            self._vision_at = 0.0
+            self._vision_plan = "none"
+            self._vision_present_until = 0.0
+            self._vision_offered = False
+            self._vision_welcome_asked = False
+            self._vision_open_until = 0.0
+            if epoch != 0 and not self.safe_hold and not self.quiet_mode() and now >= self._vision_next_welcome:
+                self._vision_open_until = now + 12.0
+                self._vision_next_welcome = now + 15.0
+            self.rec.write("vision", what="camera_epoch", live=epoch != 0, epoch=epoch)
+            await self.send(type="camera", available=True, live=epoch != 0)
+
+        self.camera_timeline.prune(self.ledger.clock())
+        if self._vision_result is not None and not self._fresh_vision(now):
+            self.rec.write("vision", what="expired")
+            self._vision_result = None
+            self._vision_offered = False
+
+        if epoch == 0 or self.safe_hold or self.hanging_up or self.asleep:
+            return
+
+        # 1) Camera just opened: offer a warm acknowledgment once the line is free.
+        if (
+            self._vision_open_until
+            and now < self._vision_open_until
+            and not self._vision_welcome_asked
+            and self.utt is None
+            and not self.speaking
+            and not self.generating
+            and "quiet" not in self.busy
+            and now - self.idle_since >= 1.2
+        ):
+            self._vision_welcome_asked = True
+            self._spawn(self._ask_camera_opened(epoch, now - self.idle_since))
+
+        # 2) Proactive visual turn in a natural gap (consults visual-floor inside quiet decision).
+        quiet_s = now - self.idle_since
+        if self._visual_gap(quiet_s, now) and "quiet" not in self.busy:
+            self._vision_offered = True
+            self._spawn(self.ask("quiet", quiet_s=quiet_s, visual_turn=True))
+
+        # 3) Active motion-triggered glimpse for server-buffered clients (client-buffered pushes camera_frames).
+        if self._vision_busy or (self.generating and self._vision_plan == "focusing"):
+            return
+        if self.camera_buffer.current() == epoch:
+            taken_epoch, frames = self.camera_buffer.take(active=True)
+            if taken_epoch == epoch and frames:
+                self._observe_scene(epoch, frames, detail="")
+
+    async def _ask_camera_opened(self, epoch: int, quiet_s: float) -> None:
+        visible = await self._check_presence()
+        if self.closed or self._vision_epoch != epoch or self.utt is not None or self.speaking or self.generating:
+            return
+        await self.ask("quiet", quiet_s=quiet_s, camera_opened=True, visible=visible)
+
+    def _observe_scene(self, epoch: int, frames: list, detail: str = "") -> None:
+        if not frames or epoch == 0 or epoch != self._active_camera_epoch() or self.vision is None:
+            return
+        self._vision_seq += 1
+        seq = self._vision_seq
+        self._vision_busy = True
+        revision = frames[-1].revision
+        sample_at = self._now() - frames[-1].age_ms / 1000.0
+        gen, utt_id = self.gen, (self.utt.id if self.utt is not None else 0)
+        self._vision_task = self._spawn(self._run_observe_scene(epoch, seq, frames, detail, revision, sample_at, gen, utt_id))
+
+    async def _run_observe_scene(
+        self,
+        epoch: int,
+        seq: int,
+        frames: list,
+        detail: str,
+        revision: int,
+        sample_at: float,
+        gen: int,
+        utt_id: int,
+    ) -> None:
+        try:
+            result = await asyncio.wait_for(
+                self.vision.observe(VisionRequest(frames=frames, focus_context=detail)),
+                self.cfg.vision_timeout_s,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - vision failure never disrupts the voice call
+            self.rec.write("vision", what="observe_error", error=f"{type(exc).__name__}: {str(exc)[:120]}")
+            return
+        finally:
+            if self._vision_seq == seq:
+                self._vision_busy = False
+                self._vision_task = None
+
+        if self.closed or self._vision_epoch != epoch or self._active_camera_epoch() != epoch:
+            return
+        ms = max(0, round((self._now() - sample_at) * 1000))
+        self.rec.write("vision", what="observed", focused=bool(detail), status=result.status, frames=len(frames), ms=ms)
+        if result.status != "observed" or not result.observation.strip():
+            return
+
+        action = self.action_snapshot()
+        if not action and self.camera_timeline.is_duplicate_played(result.observation):
+            decision = {"vision_use": "ignore"}
+        else:
+            state = vision_decision.state(self, result.observation, action=action)
+            qs = vision_decision.questions(needs_detail=result.needs_detail and not detail, action_kind=action["kind"] if action else "")
+            answers = await self._ask("vision", qs, state)
+            if self.closed or self._vision_epoch != epoch or self._active_camera_epoch() != epoch:
+                return
+            decision = vision_decision.decide(
+                answers,
+                needs_detail=result.needs_detail and not detail,
+                has_character_action=action is not None,
+            )
+
+        now = self._now()
+        use = decision.get("vision_use", "hold")
+        strategy = decision.get("vision_strategy", "")
+        refocus = decision.get("vision_action") == "focus" and result.needs_detail and not detail
+        stale = (
+            gen != self.gen
+            or utt_id != (self.utt.id if self.utt is not None else 0)
+            or self.utt is not None
+            or self.safe_hold
+            or self.hanging_up
+            or now - sample_at >= self.cfg.vision_fresh_s
+        )
+        if refocus and not stale and not self.speaking and now >= self._vision_next_focus:
+            latest_epoch, more = await self._pull_camera_frames("detail", 3)
+            if latest_epoch == epoch and more and more[-1].revision == revision:
+                self._vision_next_focus = now + self.cfg.vision_refocus_cooldown_s
+                self._observe_scene(epoch, more[-3:], detail=result.observation)
+                return
+
+        if stale and use != "ignore":
+            use = "hold"
+        if not stale and strategy == "space":
+            self._vision_space_until = max(self._vision_space_until, now + 25.0)
+            self._vision_result = None
+        result.use = use
+        result.strategy = strategy
+        self.camera_timeline.remember(self.ledger.clock(sample_at), result.observation, use, revision=revision, now=self.ledger.clock())
+        self.rec.write("vision", what="attention", use=use, strategy=strategy)
+        await self.send(type="decision", what="vision", action=use, strategy=strategy or None)
+        if use in ("blend", "speak"):
+            self._vision_offered = False
+            self._vision_result = result
+            self._vision_at = sample_at
+
+    async def _check_presence(self) -> bool:
+        """Single-frame CPU presence check (never calls VLM or logs frame data)."""
+        if self.vision is None:
+            return False
+        epoch, frames = await self._pull_camera_frames("presence", 1)
+        if epoch == 0 or not frames:
+            return False
+        try:
+            res = await asyncio.wait_for(
+                self.vision.observe(VisionRequest(frames=[frames[-1]], presence_only=True)),
+                min(2.5, self.cfg.vision_timeout_s),
+            )
+        except Exception:  # noqa: BLE001 - presence check is best-effort
+            return False
+        self.rec.write("vision", what="presence", status=res.status)
+        if res.status == "present" and self._active_camera_epoch() == epoch:
+            self._vision_present_until = self._now() + 12.0
+            return True
+        return False
+
+    def plan_vision_turn(self, utt_id: int, text: str, answers: dict, *, has_candidate: bool) -> None:
+        """Store Jev's turn-time visual plan (`focus`, `reuse`, `history`, or `none`) for commit."""
+        self._vision_plan_text = self._norm_words(text)
+        self._vision_plan_utt = utt_id
+        self._vision_plan = "none"
+        vision_probs = P(answers, "vision")
+        choice = (answers.get("vision") or {}).get("choice") or (max(vision_probs, key=vision_probs.get) if vision_probs else "talk")
+        action = evidence_action(camera=True, answers=answers, has_candidate=has_candidate, glimpse=False)
+        if choice == "inspect":
+            if vision_probs.get("inspect", 0.0) < 0.75 and not explicit_look(text):
+                return
+            if action == "reuse" and self.camera_timeline.events:
+                self._vision_plan = "reuse"
+                self._vision_reuse_at = self.camera_timeline.events[-1].at
+            else:
+                self._vision_plan = "focus"
+        elif choice == "relate":
+            self._vision_plan = "history"
+
+    async def _prepare_vision(
+        self,
+        kind: str,
+        user_text: str,
+        gen: int,
+        *,
+        answers_user: bool,
+        vision_override: VisionResult | None = None,
+    ) -> tuple[dict | None, bool, bool]:
+        """Resolve one-turn visual evidence (reuse, passive focus, history relate, proactive speak/blend, or presence)."""
+        if self.vision is None or kind in ("safe_word", "hangup"):
+            return None, False, False
+        epoch = self._active_camera_epoch()
+        if epoch == 0:
+            return None, False, False
+        now = self._now()
+
+        if vision_override is not None and vision_override.use == "opened":
+            return (
+                {"camera": vision_override.status, "observation": "", "use": "opened"},
+                True,
+                vision_override.status == "present",
+            )
+
+        current_utt = self.utt.id if self.utt is not None else 0
+        matched = (
+            answers_user
+            and current_utt > 0
+            and self._vision_plan_utt == current_utt
+            and self._vision_epoch == epoch
+            and self._vision_plan_text == self._norm_words(user_text)
+        )
+        plan = self._vision_plan if matched else "none"
+
+        if answers_user and plan == "reuse":
+            latest_epoch, latest_rev = self._latest_camera_revision()
+            reusable = (
+                self.camera_timeline.reusable(
+                    self.ledger.clock(),
+                    epoch=latest_epoch,
+                    active_epoch=epoch,
+                    latest_revision=latest_rev,
+                    reuse_at=self._vision_reuse_at,
+                )
+                if latest_rev >= 0
+                else None
+            )
+            if reusable is not None:
+                reusable.gen = gen
+                self._vision_open_until = 0.0
+                self._vision_result = None
+                self.rec.write("vision", what="reused")
+                return {"camera": "observed", "observation": reusable.observation, "use": "inspect"}, False, False
+            plan = "focus"
+
+        if answers_user and user_text and (plan == "focus" or explicit_look(user_text)):
+            self._vision_plan = "focusing"
+            self._vision_open_until = 0.0
+            self._vision_result = None
+            self._cancel_vision()
+            taken_epoch, frames = await self._pull_camera_frames("focus", 9)
+            if taken_epoch != epoch or not frames:
+                return {"camera": "unclear", "observation": "", "use": "inspect"}, False, False
+            try:
+                res = await asyncio.wait_for(
+                    self.vision.observe(VisionRequest(frames=frames, question=user_text)),
+                    self.cfg.vision_timeout_s,
+                )
+            except Exception as exc:  # noqa: BLE001 - timeout/error falls back to unclear without breaking voice
+                self.rec.write("vision", what="focus_error", error=f"{type(exc).__name__}: {str(exc)[:120]}")
+                return {"camera": "unclear", "observation": "", "use": "inspect"}, False, False
+            self.rec.write("vision", what="focus", status=res.status, frames=len(frames))
+            if self._active_camera_epoch() == epoch and res.status == "observed" and res.observation.strip():
+                sample_at = self.ledger.clock(now - frames[-1].age_ms / 1000.0)
+                self.camera_timeline.remember(
+                    sample_at,
+                    res.observation.strip(),
+                    "inspect",
+                    gen=gen,
+                    revision=frames[-1].revision,
+                    now=self.ledger.clock(),
+                )
+                return {"camera": "observed", "observation": res.observation.strip()[:320], "use": "inspect"}, False, False
+            return {"camera": "unclear", "observation": "", "use": "inspect"}, False, False
+
+        related = answers_user and plan == "history"
+        if answers_user and not related:
+            # The user's new topic supersedes an unspent proactive observation.
+            self._vision_result = None
+            return None, False, False
+
+        blend = related and self._fresh_vision(now) and self._vision_result is not None and self._vision_result.use == "blend"
+        if related and not blend:
+            earlier = self.camera_timeline.earlier_for_relate(self.ledger.clock())
+            self._vision_result = None
+            if earlier:
+                return {"camera": "history", "observation": "", "use": "relate", "earlier": earlier}, False, False
+            return None, False, False
+
+        if blend or (
+            self._fresh_vision(now)
+            and self._vision_result is not None
+            and self._vision_result.use == "speak"
+            and kind in ("lead", "check")
+        ):
+            res = self._vision_result
+            self._vision_result = None
+            self._vision_offered = False
+            self.camera_timeline.attach_gen(res.observation, gen)
+            payload = {"camera": res.status, "observation": res.observation[:320], "use": res.use}
+            if res.strategy in ("answer", "play", "callback", "share"):
+                payload["strategy"] = res.strategy
+            return payload, False, False
+
+        if kind == "check" and self._vision_epoch == epoch and now < self._vision_present_until:
+            return {"camera": "present", "observation": ""}, False, True
+
+        return None, False, False
+
+    def _with_ephemeral_context(
+        self,
+        messages: list[dict],
+        *,
+        kind: str,
+        answers_user: bool,
+        evidence: dict | None,
+        action: dict | None,
+    ) -> list[dict]:
+        """Inject one-turn camera system framing, JSON visual evidence, and character_action without mutating Ledger."""
+        out = [dict(m) for m in messages]
+        if self.camera_live and out and out[0].get("role") == "system":
+            out[0]["content"] = out[0]["content"] + "\n\n" + prompt_text("camera")
+        if not out or out[-1].get("role") != "user":
+            return out
+        if action and action.get("reaction") != "other" and kind in ("spoke", "trailed", "called", "lead", "check", "aside"):
+            prefix, sep, words = out[-1]["content"].partition("\n")
+            completed_whistle = action.get("kind") == "whistle" and action.get("phase") == "completed"
+            cue = prompt_text("after-whistle" if completed_whistle else "action-live")
+            cue += "\n" + json.dumps({"character_action": action}, ensure_ascii=False)
+            out[-1]["content"] = f"{prefix}\n{cue}" + (f"{sep}{words}" if words else "")
+        if evidence:
+            prefix, sep, words = out[-1]["content"].partition("\n")
+            if evidence.get("earlier") and answers_user and prefix.endswith("]"):
+                prefix = prefix[:-1] + " · " + prompt_text("relate") + "]"
+            strategy = evidence.get("strategy") or ""
+            if strategy and kind in ("lead", "check", "spoke", "trailed", "called") and evidence.get("observation") and prefix.endswith("]"):
+                move = visual_move(strategy)
+                if move:
+                    prefix = prefix[:-1] + " · " + move + "]"
+            record = json.dumps(evidence, ensure_ascii=False)
+            out[-1]["content"] = f"{prefix}\n{record}" + (f"{sep}{words}" if words else "")
+        return out
+
     UNPROMPTED = ("lead", "check", "hangup", "settle", "remark")   # lines the agent says into a quiet on its own
 
-    async def respond(self, kind: str, quiet_s: float = 0.0, who: str = "", task_ids: set[int] | None = None):
+    async def respond(self, kind: str, quiet_s: float = 0.0, who: str = "", task_ids: set[int] | None = None,
+                      *, vision_override: VisionResult | None = None):
         self.gen += 1
         gen = self.gen
         self.generating = True
@@ -1876,6 +2602,7 @@ class Session:
         self.response_task, self.response_state = response_task, response_state
         self.last_kind = kind
         event = speaking.EVENTS.get(kind, speaking.UNKNOWN)
+        user_text = self.utt.text if self.utt is not None and event.answers_user else ""
         if self.utt is not None and event.answers_user:      # the words this reply answers (_already_answering)
             response_state["answering"] = re.sub(r"[\W_]+", "", (self.utt.text or "").lower())
         status_words = self.utt.heard if self.utt is not None and event.answers_user and kind != "hushed" else ""
@@ -1890,6 +2617,15 @@ class Session:
                                 if kind == "called" else None)
         if self.asleep:
             await self.wake("speak")              # it never talks in its sleep
+        evidence, camera_opened, visible = await self._prepare_vision(
+            kind, user_text, gen, answers_user=event.answers_user, vision_override=vision_override,
+        )
+        if gen != self.gen or self.closed:
+            self.generating = False
+            return
+        action_snap = self.action_snapshot()
+        if action_snap is not None and action_snap.get("phase") != "playing":
+            self.actions.consume()
         news = [t for t in self.tasks if t.news and (task_ids is None or t.id in task_ids)]
         waiting_news = {t.id: (t.status, t.result) for t in news if t.status == T.WAITING}
         # Whoever speaks knows where its work stands: a result that has come back is in front of the responder on every
@@ -1899,6 +2635,12 @@ class Session:
         told_ids = {t.id for t in self.tasks if not t.open and not t.news}
         response_state["reportable"] = result_ids | set(status_news)
         line = self.data_line(kind, quiet_s, who=who, news=True, task_ids=task_ids)
+        if kind in ("check", "lead") and camera_opened:
+            line = speaking.data_line(self.pace, prompt_text("camera-opened"), self.speak_language)
+        elif kind in ("check", "lead") and evidence and evidence.get("camera") == "observed" and evidence.get("observation"):
+            line = speaking.data_line(self.pace, prompt_text("notice"), self.speak_language)
+        elif kind == "check" and self.camera_live:
+            line = speaking.data_line(self.pace, prompt_text("present" if visible else "quiet-camera"), self.speak_language)
         if status_line:
             line += f"\nwhere the work stands, as recorded (for if they are asking about it): {status_line}"
         if self.utt is not None and event.answers_user:
@@ -1918,8 +2660,14 @@ class Session:
             self.judged = None
         else:
             self.ledger.user("", line, who=self.p.short).at = self.ledger.clock()   # no words of theirs: the line she was given
-        messages = [{"role": "system", "content": self.system},
-                    *self.ledger.messages(self.p.short, task_results=result_ids | told_ids)]
+        messages = self._with_ephemeral_context(
+            [{"role": "system", "content": self.system},
+             *self.ledger.messages(self.p.short, task_results=result_ids | told_ids)],
+            kind=kind,
+            answers_user=event.answers_user,
+            evidence=evidence,
+            action=action_snap,
+        )
         turn = self.ledger.agent("", who=self.p.short)
         self.replies[gen] = turn
         self.rec.write("respond", gen=gen, kind=kind, data_line=line)
@@ -2151,6 +2899,9 @@ class Session:
 
     async def safe_word(self, text: str):
         self.safe_hold, self.safe_at = True, time.monotonic()
+        self._cancel_vision()
+        self._vision_result = None
+        self._vision_open_until = 0.0
         await self._stop_line()
         self.utt = None
         self.pace = self.cfg.start_pace

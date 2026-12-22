@@ -23,11 +23,29 @@ from .judge import questions as Q
 Edit = Callable[[str, dict], dict]
 
 
-def rebuild(purpose: str, answers: dict, state: str) -> dict:
+def _state_snippet(state: str | dict) -> str:
+    """Short one-line summary of a recorded state (plain text or structured dict) for FLIP output."""
+    if isinstance(state, str):
+        lines = state.splitlines()
+        return lines[-1][:120] if lines else ""
+    if isinstance(state, dict):
+        for key in ("new_glimpse", "user_latest_words", "user_words_over_it", "user_words_so_far", "session_activity"):
+            val = state.get(key)
+            if isinstance(val, str) and val.strip():
+                return f"{key}: {val.strip()}"[:120]
+        call = state.get("call")
+        if isinstance(call, str) and call.strip():
+            return call.splitlines()[-1][:120]
+        return json.dumps(state, ensure_ascii=False)[:120]
+    return str(state)[:120]
+
+
+def rebuild(purpose: str, answers: dict, state: str | dict) -> dict:
     """For logs written before the questions were recorded: today's wording of the built-in questions, guessed from the
     choices that were answered and from the name and pace in the state text."""
-    name = state.split("between the user and ", 1)[1].split(".", 1)[0]
-    pace = state.split("Current pace of the call: ", 1)[1].split(".", 1)[0]
+    text = state.get("call", "") if isinstance(state, dict) else str(state)
+    name = text.split("between the user and ", 1)[1].split(".", 1)[0]
+    pace = text.split("Current pace of the call: ", 1)[1].split(".", 1)[0]
     out = {}
     for key, probs in answers.items():
         if key == "floor":
@@ -70,7 +88,7 @@ async def replay(judge, entries: Iterable[dict], edit: Edit | None = None, out: 
             n += 1
             if o != w:
                 flips += 1
-                out(f"FLIP {key}: {o} -> {w} | {state.splitlines()[-1][:120]}")
+                out(f"FLIP {key}: {o} -> {w} | {_state_snippet(state)}")
     return n, flips
 
 
@@ -83,7 +101,7 @@ def load_edit(path: str) -> Edit:
 
 def add_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("logs", nargs="+", help="call logs (runs/*.jsonl)")
-    ap.add_argument("--purpose", default="floor", help="a decision's name: turn, listen, floor, cut_in, quiet, ...")
+    ap.add_argument("--purpose", default="floor", help="a decision's name: turn, listen, floor, cut_in, quiet, vision, ...")
     ap.add_argument("--edit", default="", help="a Python file defining edit(purpose, questions) -> questions")
 
 
